@@ -47,7 +47,7 @@ skills, and only `deep-research` fans out into parallel subagents during literat
 
 ---
 
-## Exposed MCP Tools (29 Tools)
+## Exposed MCP Tools (32 Tools)
 
 | Bridge Module | Tools | Reused DeepTutor Module |
 | :--- | :--- | :--- |
@@ -55,12 +55,23 @@ skills, and only `deep-research` fans out into parallel subagents during literat
 | **Mastery (9)** | `mastery_paths`, `mastery_build`, `mastery_status`, `mastery_profile`, `mastery_quiz`, `mastery_grade`, `mastery_assess`, `mastery_revise`, `mastery_control` | `deeptutor.learning.*`, `deeptutor.capabilities.mastery.choices`, `deeptutor.tools.question_bank` |
 | **Reading (6)** | `reading_open`, `reading_outline`, `reading_search`, `reading_read`, `reading_verify_quote`, `reading_annotate` | `deeptutor.reading.{store,service}` |
 | **Study Assets (6)** | `memory_read`, `memory_write`, `learning_journal_status`, `learning_journal_update`, `question_bank`, `notebook` | `deeptutor.tools.builtin`, `deeptutor.tools.learning_journal_tools`, `deeptutor.services.notebook`, `deeptutor.tools.write_note` |
-| **Knowledge & Research (5)** | `kb_list`, `kb_files`, `kb_search`, `paper_search`, `research_primary_source` | `deeptutor.knowledge.{manager,manifest}`, `deeptutor.tools.rag_tool` (with local full-text fallback), `deeptutor.tools.research_tools` |
+| **Knowledge, Embedding & Research (8)** | `embedding_config`, `kb_create`, `kb_add_documents`, `kb_list`, `kb_files`, `kb_search`, `paper_search`, `research_primary_source` | `deeptutor.services.config`, `deeptutor.services.embedding.config`, `deeptutor.knowledge.*`, `deeptutor.tools.{rag_tool,research_tools}` |
 
-> **Deterministic fallback for `kb_search`**: When optional vector RAG dependencies or an embedding
-> index are not configured, `kb_search` automatically falls back to deterministic full-text
-> excerpt search over readable files inside the knowledge base and returns exact `[filename]`
-> citations with `"backend": "local_text_fallback"`.
+> **Deterministic fallback for `kb_search`**: When no embedding model is configured or an embedding
+> index is unavailable, `kb_search` automatically falls back to deterministic full-text excerpt
+> search over readable files inside the knowledge base and returns exact `[filename]` citations
+> with `"backend": "local_text_fallback"`.
+
+---
+
+## Configuring Vector RAG (Google AI Studio Free Tier or Local Ollama)
+
+1. **Set `GEMINI_API_KEY` (for Google AI Studio Free Tier)**:
+   - Open Antigravity App → **Plugins → Installed → MCP Servers** → **Copy Config File Path** (or edit `~/.gemini/config/plugins/antigravity-deeptutor/mcp_config.json`) and add `"GEMINI_API_KEY": "your-key"` under `mcpServers.deeptutor.env` (or export `GEMINI_API_KEY` in your shell).
+   - No plaintext key is ever saved to `model_catalog.json` — the plugin only stores `api_key_env: "GEMINI_API_KEY"`.
+2. **Configure & build a knowledge base in chat**:
+   - Tell Antigravity: *"Configure Embedding with Google AI Studio `gemini-embedding-001` (768 dims), then build a knowledge base named `ml_papers` from `./papers`."*
+   - For 100% local offline RAG (no API key): *"Configure Embedding with local Ollama `nomic-embed-text`."*
 
 ---
 
@@ -68,12 +79,13 @@ skills, and only `deep-research` fans out into parallel subagents during literat
 
 ### Option 1: One-Command Install from Release Package (Recommended)
 
-Download and unpack `antigravity-deeptutor-0.1.0.tar.gz` (or `.zip`) from the
+Download and unpack `antigravity-deeptutor-v0.2.0.tar.gz` (or `.zip`) from the
 [GitHub Releases](https://github.com/dfzgogogo/DeepTutor/releases) page, then run:
 
 ```bash
-tar -xzf antigravity-deeptutor-0.1.0.tar.gz
-cd antigravity-deeptutor
+curl -fsSLO https://github.com/dfzgogogo/DeepTutor/archive/refs/tags/antigravity-deeptutor-v0.2.0.tar.gz
+tar -xzf antigravity-deeptutor-v0.2.0.tar.gz
+cd DeepTutor-antigravity-deeptutor-v0.2.0
 ./install.sh
 ```
 
@@ -101,7 +113,7 @@ DeepTutor installation, point `DEEPTUTOR_HOME` to the same directory.
 ## Verification
 
 ```bash
-# List all 29 registered MCP tools
+# List all 32 registered MCP tools
 python3 server/deeptutor_mcp_server.py --list-tools
 
 # Run unit + end-to-end stdio MCP tests

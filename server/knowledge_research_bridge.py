@@ -1,16 +1,24 @@
-"""Bridge for DeepTutor knowledge bases and primary-source research (5 tools).
+"""Bridge for DeepTutor knowledge bases, embedding config, and research (8 tools).
 
 Reuses :class:`deeptutor.knowledge.manager.KnowledgeBaseManager`,
-:mod:`deeptutor.knowledge.manifest`, :func:`deeptutor.tools.rag_tool.rag_search`,
-and :mod:`deeptutor.tools.research_tools`. When optional RAG dependencies or
-vector indices are unavailable, ``kb_search`` falls back cleanly to
-deterministic full-text excerpt search across readable KB files.
+:mod:`deeptutor.knowledge.manifest`, :mod:`deeptutor.knowledge.initializer`,
+:mod:`deeptutor.knowledge.add_documents`,
+:mod:`deeptutor.services.config`, :mod:`deeptutor.services.embedding.config`,
+:func:`deeptutor.tools.rag_tool.rag_search`, and
+:mod:`deeptutor.tools.research_tools`.
+
+Secrets are never persisted in plaintext: ``embedding_config`` stores only an
+environment variable name (``api_key_env``, e.g. ``GEMINI_API_KEY``) and
+resolves it in memory via ``embedding_config_scope`` at runtime.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +42,76 @@ _TEXT_SUFFIXES = {
     ".py",
     ".tex",
 }
+_INGESTABLE_SUFFIXES = _TEXT_SUFFIXES | {
+    ".pdf",
+    ".docx",
+    ".pptx",
+    ".xlsx",
+    ".epub",
+    ".html",
+    ".htm",
+}
 _MAX_FALLBACK_FILE_BYTES = 1_000_000
+
+_PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
+    "gemini": {
+        "model": "gemini-embedding-001",
+        "dimension": 768,
+        "api_key_env": "GEMINI_API_KEY",
+        "batch_size": 10,
+        "batch_delay": 0.6,
+        "requires_key": True,
+    },
+    "ollama": {
+        "model": "nomic-embed-text",
+        "dimension": 0,
+        "api_key_env": "",
+        "base_url": "http://localhost:11434",
+        "batch_size": 16,
+        "batch_delay": 0.0,
+        "requires_key": False,
+    },
+    "openai": {
+        "model": "text-embedding-3-small",
+        "dimension": 1536,
+        "api_key_env": "OPENAI_API_KEY",
+        "batch_size": 16,
+        "batch_delay": 0.0,
+        "requires_key": True,
+    },
+    "openai_compatible": {
+        "model": "",
+        "dimension": 0,
+        "api_key_env": "EMBEDDING_API_KEY",
+        "batch_size": 10,
+        "batch_delay": 0.0,
+        "requires_key": True,
+    },
+    "aliyun": {
+        "model": "text-embedding-v3",
+        "dimension": 1024,
+        "api_key_env": "DASHSCOPE_API_KEY",
+        "batch_size": 10,
+        "batch_delay": 0.0,
+        "requires_key": True,
+    },
+    "cohere": {
+        "model": "embed-multilingual-v3.0",
+        "dimension": 1024,
+        "api_key_env": "COHERE_API_KEY",
+        "batch_size": 16,
+        "batch_delay": 0.0,
+        "requires_key": True,
+    },
+    "jina": {
+        "model": "jina-embeddings-v3",
+        "dimension": 1024,
+        "api_key_env": "JINA_API_KEY",
+        "batch_size": 16,
+        "batch_delay": 0.0,
+        "requires_key": True,
+    },
+}
 
 
 def _tokenize(text: str) -> list[str]:
@@ -131,8 +208,418 @@ def _load_kb_entry(
     return resolve_kb_dir(kb_root, kb_name), entry
 
 
+def _active_embedding_metadata() -> dict[str, Any]:
+    """Read active embedding settings without leaking any secret value."""
+    from deeptutor.services.config import get_model_catalog_service
+
+    catalog = get_model_catalog_service().load()
+    emb = (catalog.get("services") or {}).get("embedding") or {}
+    active_pid = emb.get("active_profile_id")
+    active_mid = emb.get("active_model_id")
+    profiles = emb.get("profiles") or []
+    profile = next((p for p in profiles if p.get("id") == active_pid), None)
+    models = (profile or {}).get("models") or []
+    model = next((m for m in models if m.get("id") == active_mid), None)
+
+    if not profile or not model:
+        return {
+            "configured": False,
+            "provider": "",
+            "model": "",
+            "dimension": 0,
+            "base_url": "",
+            "api_key_env": "",
+            "api_key_present": False,
+            "ready_for_rag": False,
+        }
+
+    provider = str(profile.get("binding") or "").strip().lower()
+    api_key_env = str(profile.get("api_key_env") or "").strip()
+    inline_key = str(profile.get("api_key") or "").strip()
+    env_key = os.environ.get(api_key_env, "").strip() if api_key_env else ""
+    requires_key = _PROVIDER_DEFAULTS.get(provider, {}).get("requires_key", True)
+    key_present = bool(env_key or inline_key)
+
+    return {
+        "configured": True,
+        "profile_id": active_pid,
+        "model_id": active_mid,
+        "provider": provider,
+        "model": str(model.get("model") or ""),
+        "dimension": int(model.get("dimension") or 0),
+        "base_url": str(profile.get("base_url") or ""),
+        "api_key_env": api_key_env,
+        "api_key_present": key_present,
+        "requires_api_key": requires_key,
+        "batch_size": profile.get("batch_size"),
+        "batch_delay": profile.get("batch_delay"),
+        "ready_for_rag": (not requires_key) or key_present,
+    }
+
+
+def _runtime_embedding_context() -> tuple[Any, dict[str, Any]]:
+    """Build an ``embedding_config_scope`` with env-resolved API key in memory."""
+    from copy import deepcopy
+
+    from deeptutor.services.config import get_model_catalog_service
+    from deeptutor.services.embedding.config import (
+        embedding_config_scope,
+        get_embedding_config,
+    )
+
+    meta = _active_embedding_metadata()
+    if not meta["configured"] or not meta["ready_for_rag"]:
+        return nullcontext(), meta
+
+    catalog = deepcopy(get_model_catalog_service().load())
+    api_key_env = meta.get("api_key_env") or ""
+    env_key = os.environ.get(api_key_env, "").strip() if api_key_env else ""
+    if env_key:
+        emb = (catalog.get("services") or {}).get("embedding") or {}
+        active_pid = emb.get("active_profile_id")
+        for profile in emb.get("profiles") or []:
+            if (
+                profile.get("id") == active_pid
+                and not str(profile.get("api_key") or "").strip()
+            ):
+                profile["api_key"] = env_key
+                break
+
+    cfg = get_embedding_config(catalog=catalog)
+    return embedding_config_scope(cfg), meta
+
+
+def _collect_source_files(raw_paths: Any) -> list[Path]:
+    if isinstance(raw_paths, str):
+        raw_paths = [raw_paths]
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise ValueError(
+            "source_paths must be a non-empty list of file or directory paths."
+        )
+
+    collected: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        candidate = Path(str(raw or "").strip()).expanduser().resolve()
+        if not candidate.exists():
+            raise ValueError(f"Path not found: {candidate}")
+        if candidate.is_file():
+            if candidate not in seen:
+                collected.append(candidate)
+                seen.add(candidate)
+        elif candidate.is_dir():
+            for child in sorted(candidate.rglob("*")):
+                if any(
+                    part.startswith(".") or part == "__pycache__"
+                    for part in child.parts
+                ):
+                    continue
+                if child.is_file() and child.suffix.lower() in _INGESTABLE_SUFFIXES:
+                    resolved = child.resolve()
+                    if resolved not in seen:
+                        collected.append(resolved)
+                        seen.add(resolved)
+    if not collected:
+        raise ValueError("No supported document files found in source_paths.")
+    return collected
+
+
+def _copy_raw_files(kb_dir: Path, files: list[Path]) -> list[str]:
+    raw_dir = kb_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for src in files:
+        dest = raw_dir / src.name
+        if dest.exists() and dest.resolve() != src.resolve():
+            stem, suffix = src.stem, src.suffix
+            idx = 1
+            while (raw_dir / f"{stem}_{idx}{suffix}").exists():
+                idx += 1
+            dest = raw_dir / f"{stem}_{idx}{suffix}"
+        if not dest.exists() or dest.resolve() != src.resolve():
+            shutil.copy2(src, dest)
+        copied.append(dest.name)
+    return copied
+
+
 def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
-    """Return the five Knowledge Base & Research MCP tool specifications."""
+    """Return the eight Knowledge Base, Embedding, & Research MCP tool specs."""
+
+    async def embedding_config(args: dict[str, Any]) -> str:
+        from deeptutor.services.config import get_model_catalog_service
+
+        action = str(args.get("action") or "status").strip().lower()
+
+        if action == "status":
+            meta = await asyncio.to_thread(_active_embedding_metadata)
+            return json_dump({"ok": True, "embedding": meta})
+
+        if action == "clear":
+
+            def _clear() -> dict[str, Any]:
+                svc = get_model_catalog_service()
+                catalog = svc.load()
+                emb = catalog.setdefault("services", {}).setdefault("embedding", {})
+                emb["profiles"] = [
+                    p
+                    for p in (emb.get("profiles") or [])
+                    if not str(p.get("id") or "").startswith("agy_")
+                ]
+                emb["active_profile_id"] = None
+                emb["active_model_id"] = None
+                svc.save(catalog)
+                return _active_embedding_metadata()
+
+            meta = await asyncio.to_thread(_clear)
+            return json_dump({"ok": True, "action": "cleared", "embedding": meta})
+
+        if action == "configure":
+            provider = str(args.get("provider") or "gemini").strip().lower()
+            defaults = _PROVIDER_DEFAULTS.get(
+                provider, _PROVIDER_DEFAULTS["openai_compatible"]
+            )
+            model_name = str(args.get("model") or defaults["model"]).strip()
+            if not model_name:
+                return error_payload(
+                    f"Provider {provider!r} requires an explicit 'model' name."
+                )
+
+            dimension = (
+                int(args["dimension"])
+                if args.get("dimension") is not None
+                else int(defaults["dimension"])
+            )
+            base_url = str(
+                args.get("base_url") or defaults.get("base_url") or ""
+            ).strip()
+            api_key_env = (
+                str(args["api_key_env"]).strip()
+                if "api_key_env" in args and args["api_key_env"] is not None
+                else str(defaults["api_key_env"])
+            )
+            batch_size = int(args.get("batch_size") or defaults["batch_size"])
+            batch_delay = (
+                float(args["batch_delay"])
+                if args.get("batch_delay") is not None
+                else float(defaults["batch_delay"])
+            )
+
+            def _save() -> dict[str, Any]:
+                svc = get_model_catalog_service()
+                catalog = svc.load()
+                emb = catalog.setdefault("services", {}).setdefault("embedding", {})
+                profiles = list(emb.get("profiles") or [])
+                profile_id = f"agy_{provider}_embedding"
+                model_id = (
+                    f"agy_{provider}_{re.sub(r'[^a-zA-Z0-9._-]+', '_', model_name)}"
+                )
+
+                new_profile: dict[str, Any] = {
+                    "id": profile_id,
+                    "name": f"Antigravity {provider.capitalize()} Embedding",
+                    "binding": provider,
+                    "base_url": base_url,
+                    # Never persist raw secrets to disk; resolve api_key_env at runtime.
+                    "api_key": "",
+                    "api_key_env": api_key_env,
+                    "batch_size": batch_size,
+                    "batch_delay": batch_delay,
+                    "models": [
+                        {
+                            "id": model_id,
+                            "name": model_name,
+                            "model": model_name,
+                            "dimension": dimension,
+                            "send_dimensions": dimension > 0,
+                        }
+                    ],
+                }
+                profiles = [p for p in profiles if p.get("id") != profile_id]
+                profiles.append(new_profile)
+                emb["profiles"] = profiles
+                emb["active_profile_id"] = profile_id
+                emb["active_model_id"] = model_id
+                svc.save(catalog)
+                return _active_embedding_metadata()
+
+            try:
+                meta = await asyncio.to_thread(_save)
+                hint = ""
+                if meta.get("requires_api_key") and not meta.get("api_key_present"):
+                    env_name = meta.get("api_key_env") or "GEMINI_API_KEY"
+                    hint = (
+                        f"Set environment variable {env_name} (in mcp_config.json env or your shell) "
+                        "to enable vector RAG indexing and search."
+                    )
+                return json_dump(
+                    {
+                        "ok": True,
+                        "action": "configured",
+                        "embedding": meta,
+                        "hint": hint,
+                    }
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                return error_payload(str(exc), provider=provider)
+
+        return error_payload("action must be 'status', 'configure', or 'clear'.")
+
+    async def kb_create(args: dict[str, Any]) -> str:
+        from deeptutor.knowledge.initializer import (
+            initialize_knowledge_base,
+            validate_knowledge_base_name,
+        )
+
+        kb_name = str(args.get("kb_name") or "").strip()
+        mode = str(args.get("mode") or "auto").strip().lower()
+        rag_provider = str(args.get("rag_provider") or "").strip() or None
+        if not kb_name:
+            return error_payload("kb_create requires 'kb_name'.")
+        if mode not in {"auto", "rag", "raw_only"}:
+            return error_payload("mode must be 'auto', 'rag', or 'raw_only'.")
+
+        try:
+            validate_knowledge_base_name(kb_name)
+            files = _collect_source_files(args.get("source_paths"))
+        except ValueError as exc:
+            return error_payload(str(exc), kb_name=kb_name)
+
+        kb_root, _manager = _kb_root_and_manager()
+        kb_dir = kb_root / kb_name
+        ctx, emb_meta = _runtime_embedding_context()
+
+        if mode == "rag" and not emb_meta.get("ready_for_rag"):
+            return error_payload(
+                "Vector RAG requested but no ready embedding model is configured. "
+                "Call embedding_config(action='configure', provider='gemini') and set GEMINI_API_KEY.",
+                kb_name=kb_name,
+                embedding=emb_meta,
+            )
+
+        if mode != "raw_only" and emb_meta.get("ready_for_rag"):
+            try:
+
+                def _run_init() -> bool:
+                    with ctx:
+                        return initialize_knowledge_base(
+                            kb_name=kb_name,
+                            source_files=[str(f) for f in files],
+                            base_dir=str(kb_root),
+                            rag_provider=rag_provider,
+                        )
+
+                ok = await asyncio.to_thread(_run_init)
+                if ok:
+                    return json_dump(
+                        {
+                            "ok": True,
+                            "kb_name": kb_name,
+                            "backend": "rag",
+                            "document_count": len(files),
+                            "files": [f.name for f in files],
+                            "embedding": {
+                                "provider": emb_meta.get("provider"),
+                                "model": emb_meta.get("model"),
+                                "dimension": emb_meta.get("dimension"),
+                            },
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                if mode == "rag":
+                    return error_payload(
+                        f"RAG initialization failed: {exc}", kb_name=kb_name
+                    )
+                copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+                return json_dump(
+                    {
+                        "ok": True,
+                        "kb_name": kb_name,
+                        "backend": "raw_only",
+                        "fallback_reason": f"{type(exc).__name__}: {exc}",
+                        "document_count": len(copied),
+                        "files": copied,
+                    }
+                )
+
+        copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+        return json_dump(
+            {
+                "ok": True,
+                "kb_name": kb_name,
+                "backend": "raw_only",
+                "document_count": len(copied),
+                "files": copied,
+                "hint": (
+                    "Created lightweight full-text KB (works immediately with kb_search). "
+                    "Configure Gemini or Ollama via embedding_config to upgrade to vector/hybrid RAG."
+                ),
+            }
+        )
+
+    async def kb_add_documents(args: dict[str, Any]) -> str:
+        from deeptutor.knowledge.add_documents import add_documents
+
+        kb_name = str(args.get("kb_name") or "").strip()
+        if not kb_name:
+            return error_payload("kb_add_documents requires 'kb_name'.")
+        try:
+            files = _collect_source_files(args.get("source_paths"))
+        except ValueError as exc:
+            return error_payload(str(exc), kb_name=kb_name)
+
+        kb_root, manager = _kb_root_and_manager()
+        kb_dir, _entry = _load_kb_entry(kb_root, kb_name, manager)
+        if not kb_dir.exists():
+            return error_payload(
+                f"Knowledge base {kb_name!r} does not exist. Call kb_create first.",
+                kb_name=kb_name,
+            )
+
+        ctx, emb_meta = _runtime_embedding_context()
+        if emb_meta.get("ready_for_rag") and (kb_dir / "metadata.json").is_file():
+            try:
+
+                def _run_add() -> int:
+                    with ctx:
+                        return add_documents(
+                            kb_name=kb_name,
+                            source_files=[str(f) for f in files],
+                            base_dir=str(kb_root),
+                        )
+
+                added_count = await asyncio.to_thread(_run_add)
+                return json_dump(
+                    {
+                        "ok": True,
+                        "kb_name": kb_name,
+                        "backend": "rag",
+                        "added_count": added_count,
+                        "files": [f.name for f in files],
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+                return json_dump(
+                    {
+                        "ok": True,
+                        "kb_name": kb_name,
+                        "backend": "raw_only",
+                        "fallback_reason": f"{type(exc).__name__}: {exc}",
+                        "added_count": len(copied),
+                        "files": copied,
+                    }
+                )
+
+        copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+        return json_dump(
+            {
+                "ok": True,
+                "kb_name": kb_name,
+                "backend": "raw_only",
+                "added_count": len(copied),
+                "files": copied,
+            }
+        )
 
     async def kb_list(_args: dict[str, Any]) -> str:
         from deeptutor.knowledge.manifest import build_manifest
@@ -225,12 +712,14 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
             )
 
         fallback_reason = ""
+        ctx, _emb_meta = _runtime_embedding_context()
         try:
-            rag_result = await rag_search(
-                query=query,
-                kb_name=kb_name,
-                kb_base_dir=str(kb_root),
-            )
+            with ctx:
+                rag_result = await rag_search(
+                    query=query,
+                    kb_name=kb_name,
+                    kb_base_dir=str(kb_root),
+                )
             rag_error = (
                 rag_result.get("error_type") or rag_result.get("error")
                 if isinstance(rag_result, dict)
@@ -344,6 +833,94 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
             return error_payload(str(exc), mode=mode)
 
     return [
+        MCPToolSpec(
+            name="embedding_config",
+            description=(
+                "Inspect, configure, or clear DeepTutor's active Embedding model for vector/hybrid "
+                "RAG (e.g. Google AI Studio Free Tier 'gemini' + 'gemini-embedding-001' at 768 dims, "
+                "local 'ollama' + 'nomic-embed-text', or 'openai'). Stores only api_key_env, never raw keys."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "configure", "clear"],
+                    },
+                    "provider": {
+                        "type": "string",
+                        "enum": sorted(_PROVIDER_DEFAULTS),
+                        "description": "Embedding provider (default 'gemini').",
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Model name, e.g. 'gemini-embedding-001', 'gemini-embedding-2', 'nomic-embed-text'.",
+                    },
+                    "dimension": {
+                        "type": "integer",
+                        "description": "Output vector dimension (default 768 for Gemini to keep FAISS compact; 0 = provider default).",
+                    },
+                    "base_url": {
+                        "type": "string",
+                        "description": "Optional custom endpoint (auto-resolved for Gemini/Ollama/OpenAI).",
+                    },
+                    "api_key_env": {
+                        "type": "string",
+                        "description": "Environment variable holding the API key (default 'GEMINI_API_KEY' for gemini, '' for ollama).",
+                    },
+                    "batch_size": {"type": "integer"},
+                    "batch_delay": {
+                        "type": "number",
+                        "description": "Seconds between embedding batches (default 0.6 for Gemini free tier pacing).",
+                    },
+                },
+                "required": ["action"],
+            },
+            handler=embedding_config,
+        ),
+        MCPToolSpec(
+            name="kb_create",
+            description=(
+                "Create a DeepTutor knowledge base from local files or directories. Builds a "
+                "vector/hybrid RAG index (FAISS + BM25) when an embedding model is ready, or "
+                "stages a lightweight full-text KB immediately if no embedding model is configured."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "kb_name": {"type": "string"},
+                    "source_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Local file and/or directory paths to ingest.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "rag", "raw_only"],
+                        "description": "'auto' uses RAG if embedding is ready else raw_only; 'rag' requires embedding; 'raw_only' skips indexing.",
+                    },
+                    "rag_provider": {"type": "string"},
+                },
+                "required": ["kb_name", "source_paths"],
+            },
+            handler=kb_create,
+        ),
+        MCPToolSpec(
+            name="kb_add_documents",
+            description="Incrementally add local files or directories to an existing DeepTutor knowledge base.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "kb_name": {"type": "string"},
+                    "source_paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": ["kb_name", "source_paths"],
+            },
+            handler=kb_add_documents,
+        ),
         MCPToolSpec(
             name="kb_list",
             description="List DeepTutor knowledge bases under DEEPTUTOR_HOME with document counts.",

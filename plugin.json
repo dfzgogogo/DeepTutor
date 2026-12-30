@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-deeptutor",
   "displayName": "DeepTutor for Antigravity",
-  "version": "0.1.0",
-  "description": "DeepTutor's 7 core teaching modes (chat, ask_questions, deep_solve, mastery_path, immersive_reading, deep_research, deep_question) powered by Antigravity skills and a zero-API-key stdio MCP server reusing DeepTutor's deterministic Python engines.",
+  "version": "0.2.0",
+  "description": "DeepTutor's 7 core teaching modes (chat, ask_questions, deep_solve, mastery_path, immersive_reading, deep_research, deep_question) powered by Antigravity skills and a 32-tool stdio MCP server reusing DeepTutor's deterministic Python engines, including Gemini/Ollama Embedding RAG setup and knowledge base management.",
   "logo": "assets/logo.png",
   "category": "Education",
   "suggestedPrompts": [

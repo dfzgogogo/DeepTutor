@@ -56,6 +56,9 @@ EXPECTED_TOOLS = {
     "learning_journal_update",
     "question_bank",
     "notebook",
+    "embedding_config",
+    "kb_create",
+    "kb_add_documents",
     "kb_list",
     "kb_files",
     "kb_search",
@@ -678,6 +681,106 @@ def test_knowledge_and_research_bridge(isolated_registry) -> None:
         )
         assert preprint["ok"] is True
         assert preprint["paper"] == "2307.08691"
+
+
+def test_embedding_config_and_kb_creation_lifecycle(
+    isolated_registry, monkeypatch, tmp_path: Path
+) -> None:
+    registry, _, home = isolated_registry
+
+    # Initially unconfigured
+    st0 = _call_json(registry, "embedding_config", action="status")
+    assert st0["ok"] is True
+    assert st0["embedding"]["configured"] is False
+
+    # Configure Google AI Studio Gemini Free Tier (env-only secret hygiene)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    cfg = _call_json(
+        registry, "embedding_config", action="configure", provider="gemini"
+    )
+    assert cfg["ok"] is True
+    assert cfg["embedding"]["provider"] == "gemini"
+    assert cfg["embedding"]["model"] == "gemini-embedding-001"
+    assert cfg["embedding"]["dimension"] == 768
+    assert cfg["embedding"]["api_key_env"] == "GEMINI_API_KEY"
+    assert cfg["embedding"]["api_key_present"] is False
+    assert cfg["embedding"]["ready_for_rag"] is False
+
+    # Setting GEMINI_API_KEY in env marks RAG ready without writing key to disk
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key-not-saved")
+    st1 = _call_json(registry, "embedding_config", action="status")
+    assert st1["embedding"]["api_key_present"] is True
+    assert st1["embedding"]["ready_for_rag"] is True
+    catalog_text = (
+        home / "data" / "user" / "settings" / "model_catalog.json"
+    ).read_text(encoding="utf-8")
+    assert "test-fake-gemini-key-not-saved" not in catalog_text
+
+    # Prepare local source docs
+    src_dir = tmp_path / "study_docs"
+    src_dir.mkdir()
+    (src_dir / "lecture1.md").write_text(
+        "Backpropagation applies the chain rule efficiently across layers.",
+        encoding="utf-8",
+    )
+    extra_doc = tmp_path / "lecture2.md"
+    extra_doc.write_text(
+        "Adam combines momentum with adaptive per-parameter learning rates.",
+        encoding="utf-8",
+    )
+
+    # Mocked vector RAG creation path when Gemini embedding is ready
+    with patch(
+        "deeptutor.knowledge.initializer.initialize_knowledge_base",
+        return_value=True,
+    ) as mock_init:
+        created_rag = _call_json(
+            registry,
+            "kb_create",
+            kb_name="ml_rag_kb",
+            source_paths=[str(src_dir)],
+            mode="rag",
+        )
+        assert created_rag["ok"] is True
+        assert created_rag["backend"] == "rag"
+        assert created_rag["embedding"]["provider"] == "gemini"
+        assert mock_init.called
+
+    # Clear embedding -> auto mode creates lightweight raw_only KB usable immediately
+    cleared = _call_json(registry, "embedding_config", action="clear")
+    assert cleared["ok"] is True
+    assert cleared["embedding"]["configured"] is False
+
+    created_raw = _call_json(
+        registry,
+        "kb_create",
+        kb_name="ml_raw_kb",
+        source_paths=[str(src_dir)],
+    )
+    assert created_raw["ok"] is True
+    assert created_raw["backend"] == "raw_only"
+
+    added = _call_json(
+        registry,
+        "kb_add_documents",
+        kb_name="ml_raw_kb",
+        source_paths=[str(extra_doc)],
+    )
+    assert added["ok"] is True
+    assert added["added_count"] == 1
+
+    hits = _call_json(
+        registry, "kb_search", kb_name="ml_raw_kb", query="adaptive per-parameter"
+    )
+    assert hits["ok"] is True
+    assert hits["hits"][0]["source"] == "lecture2.md"
+
+    # Local Ollama requires no API key
+    ollama = _call_json(
+        registry, "embedding_config", action="configure", provider="ollama"
+    )
+    assert ollama["ok"] is True
+    assert ollama["embedding"]["ready_for_rag"] is True
 
 
 # ---------------------------------------------------------------------------

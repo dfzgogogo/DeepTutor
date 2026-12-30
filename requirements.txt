@@ -1,0 +1,10 @@
+# DeepTutor core + modular engines reused by the 7 teaching modes
+deeptutor>=1.8.0
+deeptutor-solve>=1.8.0
+deeptutor-mastery>=1.8.0
+deeptutor-reading>=1.8.0
+deeptutor-memory>=1.8.0
+deeptutor-notebook>=1.8.0
+deeptutor-research>=1.8.0
+deeptutor-questions>=1.8.0
+mcp>=1.30.0,<2.0.0

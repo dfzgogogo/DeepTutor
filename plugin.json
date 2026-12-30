@@ -1,0 +1,36 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antigravity-deeptutor",
+  "displayName": "DeepTutor for Antigravity",
+  "version": "0.1.0",
+  "description": "DeepTutor's 7 core teaching modes (chat, ask_questions, deep_solve, mastery_path, immersive_reading, deep_research, deep_question) powered by Antigravity skills and a zero-API-key stdio MCP server reusing DeepTutor's deterministic Python engines.",
+  "logo": "assets/logo.png",
+  "category": "Education",
+  "suggestedPrompts": [
+    "Build a Mastery Path syllabus to learn Linear Algebra from scratch and assess my baseline",
+    "Solve this calculus proof step by step using Deep Solve and verify the result",
+    "Open my local paper PDF in Immersive Reading and summarize its main theorem with page citations",
+    "Conduct a Deep Research report comparing FlashAttention-2 and FlashAttention-3 using arXiv papers",
+    "Generate a 5-question Deep Question practice quiz focused on my weak spots"
+  ],
+  "author": {
+    "name": "dfzgogogo (based on HKUDS/DeepTutor)",
+    "url": "https://github.com/dfzgogogo/DeepTutor"
+  },
+  "homepage": "https://github.com/dfzgogogo/DeepTutor",
+  "repository": "https://github.com/dfzgogogo/DeepTutor",
+  "license": "Apache-2.0",
+  "keywords": [
+    "deeptutor",
+    "education",
+    "tutoring",
+    "mastery-learning",
+    "deep-solve",
+    "immersive-reading",
+    "deep-research",
+    "deep-question",
+    "spaced-repetition",
+    "mcp",
+    "skills"
+  ]
+}

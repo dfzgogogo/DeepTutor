@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "deeptutor": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/server/deeptutor_mcp_server.py"
+      ],
+      "env": {
+        "DEEPTUTOR_HOME": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

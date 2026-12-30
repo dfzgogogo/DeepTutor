@@ -104,9 +104,14 @@ def _parse_modules(raw_modules: Any) -> tuple[list[Any], dict[str, Any]]:
                 )
             )
             if client_ref or prereq_refs or source_refs:
+                # Merge explicit prerequisite_ids so resolve_relation_refs never
+                # wipes them when only client_ref or topic_source_refs is set.
+                combined_prereq_refs = list(
+                    dict.fromkeys([*prereq_ids, *prereq_refs])
+                )
                 relation_refs[kp_id] = RelationRefs(
                     client_ref=client_ref,
-                    prerequisite_refs=prereq_refs,
+                    prerequisite_refs=combined_prereq_refs,
                     topic_source_refs=source_refs,
                 )
         modules.append(
@@ -119,6 +124,45 @@ def _parse_modules(raw_modules: Any) -> tuple[list[Any], dict[str, Any]]:
             )
         )
     return modules, relation_refs
+
+
+def _resolve_revision_prereqs(
+    modules: list[Any], relation_refs: dict[str, Any]
+) -> None:
+    """Resolve prerequisite_refs into prerequisite_ids before preview_module_revision.
+
+    LearningService.preview_module_revision does not accept relation_refs, so
+    resolving them here ensures both explicit prerequisite_ids and client_ref-based
+    prerequisite_refs survive preview and commit.
+    """
+    if not relation_refs:
+        return
+    aliases: dict[str, str] = {
+        kp.id: kp.id for mod in modules for kp in mod.knowledge_points
+    }
+    for kp_id, specs in relation_refs.items():
+        alias = str(getattr(specs, "client_ref", "") or "").strip()
+        if not alias:
+            continue
+        if alias in aliases and aliases[alias] != kp_id:
+            raise ValueError(f"Objective reference {alias!r} is ambiguous.")
+        aliases[alias] = kp_id
+
+    for mod in modules:
+        for kp in mod.knowledge_points:
+            specs = relation_refs.get(kp.id)
+            if specs is None:
+                continue
+            resolved: list[str] = list(dict.fromkeys(kp.prerequisite_ids or ()))
+            for ref in getattr(specs, "prerequisite_refs", ()) or ():
+                if ref not in aliases:
+                    raise ValueError(
+                        f"Objective {kp.name!r} has unknown prerequisite ref {ref!r}."
+                    )
+                target_id = aliases[ref]
+                if target_id not in resolved:
+                    resolved.append(target_id)
+            kp.prerequisite_ids = resolved
 
 
 def _parse_choice_options(raw_options: Any) -> list[Any]:
@@ -671,7 +715,8 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
 
         try:
             if action == "preview":
-                modules, _ = _parse_modules(args.get("modules"))
+                modules, relation_refs = _parse_modules(args.get("modules"))
+                _resolve_revision_prereqs(modules, relation_refs)
                 module_order = args.get("module_order")
                 if isinstance(module_order, list) and module_order:
                     order_map = {str(mid): idx for idx, mid in enumerate(module_order)}
@@ -777,16 +822,17 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 progress, abandoned = await asyncio.to_thread(
                     service.abandon_active_question, pid
                 )
-                return json_dump(
-                    {
-                        "ok": True,
-                        "path_id": pid,
-                        "abandoned": abandoned,
-                        "status": _status_payload(
-                            service, progress, state.get_mastery_mode(pid)
-                        ),
-                    }
-                )
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "path_id": pid,
+                    "abandoned": abandoned,
+                    "status": _status_payload(
+                        service, progress, state.get_mastery_mode(pid)
+                    ),
+                }
+                if not abandoned:
+                    payload["note"] = "No open pending question to skip."
+                return json_dump(payload)
 
             return error_payload(
                 "Unknown action. Expected 'set_mode', 'switch_path', 'defer_objective', or 'skip_question'."

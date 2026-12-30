@@ -22,7 +22,7 @@ Solve the problem rigorously from end to end using DeepTutor's deterministic pla
 2. **Execute one step at a time**:
    - Work strictly on the current `next` step returned by the planner.
    - Use real tools to verify work rather than hand-waving:
-     - Run Python (`run_command` with `sympy`/arithmetic checks) for symbolic or numerical verification.
+     - Run Python (`run_command` with `sympy`/arithmetic checks) for symbolic or numerical verification. If `sympy` is not installed in the current environment, fall back cleanly to stdlib `math`/numerical quadrature.
      - Call `kb_search` or `reading_read` when referencing theorems/formulas from the learner's materials.
    - When a step is genuinely complete and verified, call `solve_finish_step(step_id="S1", summary="...")` with the concise intermediate result/conclusion.
    - **Never** skip steps or mark a step done before actually completing the work.

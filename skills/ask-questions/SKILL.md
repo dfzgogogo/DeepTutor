@@ -19,6 +19,7 @@ original request in the same flow.
    - Inspect prior conversation turns, earlier answers, `memory_read`, `learning_journal_status`, and any referenced files/KBs if relevant.
    - **Never re-ask** facts the learner has already stated or confirmed. If new context contradicts an earlier answer, ask only about the changed detail and note why.
 2. **Start immediately with `ask_question`**:
+   - If the `ask_question` UI tool is unavailable, present concise numbered options inline in markdown and stop to wait for the learner's reply.
    - Do **not** output a premature answer, long preamble, or apology before asking.
    - Ask **1 to 4 concise, high-information-value questions** that only the learner can supply.
    - Focus on concrete unknowns:

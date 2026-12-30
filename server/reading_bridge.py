@@ -103,6 +103,32 @@ _NUMBERED_HEADING_RE = re.compile(
 _CAPTION_PREFIX_RE = re.compile(
     r"^(?:fig(?:ure)?\.?|table|eq(?:uation)?\.?|图|表|式)\s*\d", re.IGNORECASE
 )
+_CAPTION_PREV_RE = re.compile(
+    r"(?:^|\s)(?:fig(?:ure)?\.?|table|eq(?:uation)?\.?)$|(?:图|表|式)$", re.IGNORECASE
+)
+_DOI_BODY_RE = re.compile(r"^(?:\d+/|doi:|aos\d+)", re.IGNORECASE)
+_TERMINAL_HEADINGS = frozenset(
+    {
+        "参考文献",
+        "references",
+        "bibliography",
+        "结束语",
+    }
+)
+_POST_CONCLUSION_HEADINGS = frozenset(
+    {
+        "参考文献",
+        "references",
+        "bibliography",
+        "致谢",
+        "acknowledgment",
+        "acknowledgments",
+        "acknowledgement",
+        "acknowledgements",
+        "附录",
+        "appendix",
+    }
+)
 _HAS_TEXT_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]{2,}")
 _DOT_LEADER_RE = re.compile(r"[.·…]{3,}")
 _BAD_HEADING_END_CHARS = ("。", ";", "；", ",", "，")
@@ -138,53 +164,134 @@ def _clean_read_text(text: str) -> str:
     return cleaned
 
 
+def _normalize_for_quote_match(text: str) -> str:
+    """Normalize CJK inter-char whitespace and line-break hyphens for fallback verification."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    norm = re.sub(r"-\s*\n\s*", "", norm)
+    norm = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return norm
+
+
+def _find_normalized_quote_locator(
+    store: Any, material_id: str, claimed_locator: int, quote: str
+) -> int | None:
+    """Return claimed_locator or first matching locator using normalized text matching."""
+    norm_quote = _normalize_for_quote_match(quote)
+    if not norm_quote:
+        return None
+    fallback_locator: int | None = None
+    for loc, text in store.iter_units(material_id):
+        if not text:
+            continue
+        if norm_quote in _normalize_for_quote_match(text):
+            if loc == claimed_locator:
+                return claimed_locator
+            if fallback_locator is None:
+                fallback_locator = loc
+    return fallback_locator
+
+
+def _dehyphenated_search(
+    store: Any, material_id: str, query: str, *, limit: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Fallback search stripping English hyphen-linebreaks (e.g. ``Veri-\\nfire``)."""
+    needle = query.lower()
+    matches: list[dict[str, Any]] = []
+    for loc, text in store.iter_units(material_id):
+        if not text:
+            continue
+        dehyph = re.sub(r"-\s*\n\s*", "", text.replace("\r\n", "\n").replace("\r", "\n"))
+        idx = dehyph.lower().find(needle)
+        if idx == -1:
+            continue
+        start = max(0, idx - 60)
+        end = min(len(dehyph), idx + len(query) + 60)
+        snippet = re.sub(r"\s+", " ", dehyph[start:end]).strip()
+        matches.append(
+            {
+                "locator": loc,
+                "citation": f"[p.{loc}]",
+                "snippet": snippet,
+                "score": None,
+            }
+        )
+    return matches[:limit], len(matches)
+
+
 def _extract_heuristic_headings(
     store: Any, manifest: Any, *, max_entries: int = _MAX_HEURISTIC_HEADINGS
 ) -> list[tuple[int, int, str]]:
     """Scan extracted unit texts for clear section headings as an outline fallback."""
     entries: list[tuple[int, int, str]] = []
     seen_titles: set[str] = set()
+    skip_numbered = False
 
     for locator, text in store.iter_units(manifest.material_id):
         if not text:
             continue
+        prev_line = ""
         for raw_line in text.splitlines():
             line = re.sub(r"[ \t\u3000]+", " ", raw_line).strip()
-            if not line or len(line) < 2 or len(line) > 80:
+            if not line:
+                continue
+            current_prev = prev_line
+            prev_line = line
+
+            if len(line) < 2 or len(line) > 80:
                 continue
             if _CAPTION_PREFIX_RE.match(line) or _DOT_LEADER_RE.search(line):
                 continue
 
             # Standalone English/Chinese heading
-            normalized_standalone = re.sub(r"\s+", "", line.rstrip(":：")).lower()
+            stripped_colon = line.rstrip(":：").strip()
+            normalized_standalone = re.sub(r"\s+", "", stripped_colon).lower()
             if (
                 normalized_standalone in _STANDALONE_HEADINGS
-                or line.rstrip(":：").lower() in _STANDALONE_HEADINGS
+                or stripped_colon.lower() in _STANDALONE_HEADINGS
             ):
-                title = line.rstrip(":：").strip()
+                if skip_numbered and normalized_standalone not in _POST_CONCLUSION_HEADINGS:
+                    continue
+                # Require Title Case / ALL CAPS for English standalone headings
+                # to avoid mid-sentence wrapped lowercase words (e.g. "methods").
+                if re.match(r"^[A-Za-z]", stripped_colon) and not stripped_colon[0].isupper():
+                    continue
+                title = stripped_colon
                 key = f"{locator}:{title.lower()}"
                 if key not in seen_titles:
                     seen_titles.add(key)
                     entries.append((locator, 1, title))
+                if normalized_standalone in {"参考文献", "references", "bibliography"}:
+                    return entries
+                if normalized_standalone in _TERMINAL_HEADINGS:
+                    skip_numbered = True
                 if len(entries) >= max_entries:
                     return entries
                 continue
 
-            # Numbered heading (e.g., `1 引言`, `2.2 面式测量`, `2.2.1 ...`)
+            if skip_numbered:
+                continue
+
+            # Numbered heading (e.g., `1 引 言`, `2.2 面式测量`, `2.2.1 ...`)
             match = _NUMBERED_HEADING_RE.match(line)
             if not match:
+                continue
+            if _CAPTION_PREV_RE.search(current_prev):
                 continue
             num_part, heading_body = match.group(1), match.group(2).strip()
             if "." not in num_part:
                 top_num = int(num_part)
                 if top_num <= 0 or top_num > 30:
                     continue
+            compact_body = re.sub(r"\s+", "", heading_body)
             if (
                 len(heading_body) < 2
                 or len(heading_body) > 60
                 or heading_body.startswith(_BAD_HEADING_START_CHARS)
                 or heading_body.endswith(_BAD_HEADING_END_CHARS)
-                or not _HAS_TEXT_RE.search(heading_body)
+                or _DOI_BODY_RE.match(heading_body)
+                or (heading_body.startswith("/") and "." in num_part)
+                or not _HAS_TEXT_RE.search(compact_body)
             ):
                 continue
 
@@ -194,6 +301,8 @@ def _extract_heuristic_headings(
             if key not in seen_titles:
                 seen_titles.add(key)
                 entries.append((locator, level, title))
+            if compact_body.lower() in _TERMINAL_HEADINGS:
+                skip_numbered = True
             if len(entries) >= max_entries:
                 return entries
 
@@ -358,8 +467,8 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
             result = await asyncio.to_thread(
                 search_material, store, mid, query, limit=all_limit
             )
+            mode = result.mode
             total_hits = len(result.hits)
-            truncated = total_hits > limit
             hits = [
                 {
                     "locator": hit.locator,
@@ -369,12 +478,21 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                 }
                 for hit in result.hits[:limit]
             ]
+            if total_hits == 0 and re.search(r"[A-Za-z]", query):
+                fallback_hits, fallback_total = await asyncio.to_thread(
+                    _dehyphenated_search, store, mid, query, limit=limit
+                )
+                if fallback_total > 0:
+                    hits = fallback_hits
+                    total_hits = fallback_total
+                    mode = "dehyphenated_fallback"
+            truncated = total_hits > limit
             return json_dump(
                 {
                     "ok": True,
                     "material_id": mid,
                     "unit": manifest.unit,
-                    "mode": result.mode,
+                    "mode": mode,
                     "query": query,
                     "total_hits": total_hits,
                     "truncated": truncated,
@@ -437,11 +555,39 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
         store = ReadingStore()
         try:
             check = await asyncio.to_thread(verify_quote, store, mid, locator, quote)
+            if check.verified:
+                return json_dump(
+                    {
+                        "ok": True,
+                        "material_id": mid,
+                        "verified": True,
+                        "locator": check.locator,
+                        "found_locator": check.found_locator,
+                        "moved": check.moved,
+                        "quote": check.quote,
+                    }
+                )
+            norm_locator = await asyncio.to_thread(
+                _find_normalized_quote_locator, store, mid, locator, quote
+            )
+            if norm_locator is not None:
+                return json_dump(
+                    {
+                        "ok": True,
+                        "material_id": mid,
+                        "verified": True,
+                        "normalized_match": True,
+                        "locator": locator,
+                        "found_locator": norm_locator,
+                        "moved": norm_locator != locator,
+                        "quote": quote,
+                    }
+                )
             return json_dump(
                 {
                     "ok": True,
                     "material_id": mid,
-                    "verified": check.verified,
+                    "verified": False,
                     "locator": check.locator,
                     "found_locator": check.found_locator,
                     "moved": check.moved,

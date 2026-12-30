@@ -20,14 +20,16 @@ Always know which mode the active path is in (`mastery_status` returns `mode`).
 Switch explicitly via `mastery_control(action="set_mode", mode=...)` and tell the learner:
 
 1. **`outline`** — Co-design or revise the syllabus. **Quiz tools are rejected here.**
-   - New topic (`intake_needed: true` / no path): first ask 1–4 tailored background questions via `ask_question` (prior knowledge, target depth, time budget, teaching preference). Record answers with `mastery_profile`.
+   - New topic (`intake_needed: true` / no path): first ask 1–4 tailored background questions via `ask_question` (prior knowledge, target depth, time budget, teaching preference). If `ask_question` is unavailable in the host UI, present concise numbered markdown options inline in chat and wait for the learner's reply.
    - Design modules organized around the **learner's goal** (not a copy of one book's chapter list). Every knowledge point needs a `type`:
      - `memory` (facts/recall) — quantitative gate
      - `procedure` (step-by-step skill/calculation) — quantitative gate
      - `concept` (deep understanding) — qualitative Feynman gate
      - `design` (open-ended judgment/tradeoffs) — qualitative Feynman gate
-   - Build the path with `mastery_build`, walk the learner through each module's purpose and order, and revise via **`mastery_revise(action="preview")` → confirm → `mastery_revise(action="commit")`** until approved. When calling `mastery_revise(action="preview")`, carry forward the existing `id` and `prerequisite_ids` on preserved knowledge points so existing prerequisites are not dropped.
+   - Build the path with **`mastery_build` FIRST**, then record intake answers with **`mastery_profile(path_id=<new_path_id>, ...)`** so existing active paths are never accidentally mutated.
+   - Walk the learner through each module's purpose and order, and revise via **`mastery_revise(action="preview")` → confirm → `mastery_revise(action="commit")`** until approved. When calling `mastery_revise(action="preview")`, carry forward the existing `id` and `prerequisite_ids` (or `prerequisite_refs`) on preserved knowledge points, and **inspect the preview diff for unexpected `prerequisite_ids: []` drops before calling `commit`**.
    - Once approved, switch to `study` via `mastery_control(action="set_mode", mode="study")`.
+   - Use **`memory_write`** only for cross-session durable preferences (e.g., global language, tone, explanation depth), and **`mastery_profile.preferences`** for path-local study style on the active curriculum.
 2. **`study`** — Advance one objective at a time from `mastery_status.next`.
    - Never silently rewrite the syllabus during `study`; switch to `outline` to revise and switch back.
    - If `due_reviews` is non-empty, offer to switch to `review`. If the learner prefers new material, leave reviews due and proceed.
@@ -47,7 +49,9 @@ Switch explicitly via `mastery_control(action="set_mode", mode=...)` and tell th
   - Never claim "just one more question!" until `mastered: true` is returned.
 - **`concept` / `design` → Feynman Check + `mastery_assess`**:
   - Ask the learner to explain the concept or defend a design decision in their own words.
-  - Evaluate strictly against the objective and grounded sources (no rubber-stamping vague restatements).
+  - Evaluate strictly against the objective, grounded sources, and this 3-point **Feynman rubric** (no rubber-stamping vague restatements):
+    - **`concept`**: (1) accurate **mechanism** (how/why it works), (2) a **boundary or edge case** (when it breaks or does not apply), and (3) a **concrete example**.
+    - **`design`**: (1) explicit **tradeoffs** between options, (2) stated **constraints**, and (3) a clear **justification** linking the choice to those constraints.
   - Call `mastery_assess(knowledge_point_id=..., passed=true|false, evidence="...")`.
   - If `passed: false`, identify the exact missing link, teach it clearly with a fresh example or analogy, and re-check.
   - If `passed: true` / `mastered: true`, congratulate briefly and advance smoothly to `next`.

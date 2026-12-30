@@ -55,10 +55,14 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
         result = await LearningStatusTool().execute()
         content = result.content
         if isinstance(content, str):
-            content = content.replace(
-                "call learning_update with op=set_mission",
-                "call learning_journal_update with op='set_mission'",
-            ).replace("learning_update", "learning_journal_update")
+            content = (
+                content.replace(
+                    "call learning_update with op=set_mission",
+                    "call learning_journal_update with op='set_mission'",
+                )
+                .replace("learning_update", "learning_journal_update")
+                .replace(" / Guided Learning", "")
+            )
         return json_dump(
             {
                 "ok": result.success,
@@ -80,14 +84,44 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
         )
 
     async def question_bank(args: dict[str, Any]) -> str:
-        from deeptutor.tools.builtin import QuestionBankTool
+        from deeptutor.tools.question_bank import run_question_bank
 
-        result = await QuestionBankTool().execute(**args)
+        outcome = await run_question_bank(
+            action=str(args.get("action") or "overview"),
+            filter_mode=str(args.get("filter") or "all"),
+            category=str(args.get("category") or ""),
+            search=str(args.get("search") or ""),
+            entry_ids=args.get("entry_ids"),
+            question=str(args.get("question") or ""),
+            user_answer=str(args.get("user_answer") or ""),
+            correct_answer=str(args.get("correct_answer") or ""),
+            explanation=str(args.get("explanation") or ""),
+            question_type=str(args.get("question_type") or ""),
+            is_correct=bool(args.get("is_correct", False)),
+            bookmarked=bool(args.get("bookmarked", True)),
+            limit=int(args.get("limit") or 20),
+        )
+        content = outcome.text if outcome.ok else outcome.error
+        if isinstance(content, str):
+            if args.get("is_correct") is True:
+                content = content.replace(
+                    "Recorded 1 wrong question",
+                    "Recorded 1 question (correct)",
+                )
+            content = content.replace(
+                "under Learning Space → Question Bank",
+                "in the question bank (query with question_bank action='list')",
+            ).replace(
+                "Learning Space → Question Bank",
+                "the question bank (query with question_bank action='list')",
+            )
         return json_dump(
             {
-                "ok": result.success,
-                "content": result.content,
-                "metadata": result.metadata,
+                "ok": outcome.ok,
+                "content": content,
+                "metadata": {"question_bank": outcome.summary}
+                if outcome.summary
+                else {},
             }
         )
 
@@ -259,6 +293,13 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
                     "user_answer": {"type": "string"},
                     "correct_answer": {"type": "string"},
                     "explanation": {"type": "string"},
+                    "question_type": {
+                        "type": "string",
+                        "description": (
+                            "Optional question type for action='record' "
+                            "(e.g. choice, fill_in_blank, short_answer, written, coding, concept)."
+                        ),
+                    },
                     "is_correct": {"type": "boolean"},
                     "bookmarked": {"type": "boolean"},
                     "limit": {"type": "integer"},

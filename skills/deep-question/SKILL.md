@@ -20,7 +20,7 @@ Before writing a single question:
    - Use `kb_search` if a relevant knowledge base exists.
    - Use `reading_search` + `reading_read` if a document is open.
    - Only fall back to general topic knowledge (or `paper_search`) when no user material overlaps.
-3. Briefly tell the learner what material/weak spots the quiz will target (do not spoil answers).
+3. Briefly tell the learner what material/weak spots the quiz will target (name the weak *topic*, never the correct value or formula before the quiz).
 
 ## Stage 2 — Plan Blueprint
 
@@ -49,6 +49,9 @@ Include concise source citations (`[p.N]` or `[filename]`) when grounded in retr
 
 ## Interactive Presentation & Post-Quiz Loop
 
-- If the learner wants to **practice interactively**, present the **questions only** first (withholding the answer key and explanations until they reply!). Once they answer, grade every item clearly with explanations, then record missed items via `question_bank(action="record", is_correct=False, ...)`.
+- If the learner wants to **practice interactively**, present the **questions only** first (withholding the answer key and explanations until they reply!). Once they answer, grade every item clearly with explanations, then run the Turn-4 recording loop:
+  - Call `question_bank(action="record", ...)` with explicit `question_type` and `category` for every graded/missed item.
+  - For `short_answer` / `written` items, apply a clear rubric threshold (e.g., pass requires hitting all core criteria / key derivation steps, otherwise mark `is_correct=False`).
+  - To resolve a previously missed item in the bank, pass its **exact original stem** with `is_correct=True`.
 - If the learner explicitly asks for a **worksheet / exam with solutions**, present the questions followed by a clearly separated **Answer Key & Explanations** section.
 - For foreign-language drills, keep target-language text verbatim and avoid premature translations.

@@ -29,8 +29,8 @@ leveraging Antigravity parallel subagents for Stage 3 and DeepTutor's primary-so
 
 - Dispatch parallel subagents (`invoke_subagent`, using `research` for local/KB inspection or `self` when calling MCP/web tools) — one subagent per sub-topic (or small batches).
 - Each subagent should gather primary-source evidence using:
-  - `kb_search` / `kb_files` (when the learner has relevant knowledge bases)
-  - `paper_search` (arXiv literature discovery + follow-up queries)
+  - `kb_search` / `kb_files` (when the learner has relevant knowledge bases; check `kb_list` and local workspace files first when asked to combine workspace materials)
+  - `paper_search` (arXiv literature discovery; use targeted `followups` and complement with `search_web` when arXiv precision is low on applied/engineering topics)
   - `research_primary_source(mode="preprint", ...)` (read versioned arXiv papers)
   - `research_primary_source(mode="audit", ...)` (static inspection of pinned GitHub commits — never execute downloaded code)
   - `search_web` (when up-to-date external sources are needed)

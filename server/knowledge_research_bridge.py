@@ -182,15 +182,53 @@ def _extract_pdf_pages(
         return None
 
 
+def _find_match_offset(token: str, text_lower: str) -> int | None:
+    if not token:
+        return None
+    if token.isascii():
+        left = r"\b" if re.match(r"^\w", token) else ""
+        right = r"\b" if re.search(r"\w$", token) else ""
+        match = re.search(f"{left}{re.escape(token)}{right}", text_lower)
+        return match.start() if match else None
+    idx = text_lower.find(token)
+    return idx if idx >= 0 else None
+
+
 def _score_paragraph(para: str, query_lower: str, tokens: list[str]) -> int:
     lower = para.lower()
     score = 0
-    if query_lower and query_lower in lower:
+    if query_lower and _find_match_offset(query_lower, lower) is not None:
         score += 10
     for tok in tokens:
-        if tok in lower:
+        if _find_match_offset(tok, lower) is not None:
             score += 2 if tok in query_lower else 1
     return score
+
+
+def _make_excerpt(
+    para: str, query_lower: str, tokens: list[str], max_len: int = 600
+) -> str:
+    if len(para) <= max_len:
+        return para
+    lower = para.lower()
+    pos = _find_match_offset(query_lower, lower) if query_lower else None
+    if pos is None:
+        offsets = [
+            off
+            for tok in tokens
+            if (off := _find_match_offset(tok, lower)) is not None
+        ]
+        pos = min(offsets) if offsets else 0
+    start = max(0, pos - max_len // 2)
+    end = min(len(para), start + max_len)
+    if end == len(para):
+        start = max(0, end - max_len)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(para) else ""
+    trim_left = len(prefix)
+    trim_right = len(suffix)
+    inner = para[start + trim_left : end - trim_right]
+    return f"{prefix}{inner}{suffix}"
 
 
 def _local_text_search(
@@ -238,7 +276,7 @@ def _local_text_search(
             for para in paragraphs:
                 score = _score_paragraph(para, query_lower, tokens)
                 if score > 0:
-                    excerpt = para if len(para) <= 600 else para[:597].rstrip() + "..."
+                    excerpt = _make_excerpt(para, query_lower, tokens)
                     hits.append(
                         {
                             "source": rel,
@@ -261,9 +299,7 @@ def _local_text_search(
                 for para in paragraphs:
                     score = _score_paragraph(para, query_lower, tokens)
                     if score > 0:
-                        excerpt = (
-                            para if len(para) <= 600 else para[:597].rstrip() + "..."
-                        )
+                        excerpt = _make_excerpt(para, query_lower, tokens)
                         hits.append(
                             {
                                 "source": rel,
@@ -967,12 +1003,21 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
             if not result.success:
                 return error_payload(result.content, query=query)
             parsed = parse_tool_json(result.content)
-            if isinstance(parsed, dict) and isinstance(parsed.get("papers"), list):
-                parsed["papers"] = parsed["papers"][:max_results]
-                if isinstance(parsed.get("comparative_matrix"), list):
-                    parsed["comparative_matrix"] = parsed["comparative_matrix"][
-                        :max_results
-                    ]
+            if isinstance(parsed, dict):
+                if (
+                    isinstance(parsed.get("next_step"), str)
+                    and "with preprint" in parsed["next_step"]
+                ):
+                    parsed["next_step"] = parsed["next_step"].replace(
+                        "with preprint",
+                        "with research_primary_source(mode='preprint')",
+                    )
+                if isinstance(parsed.get("papers"), list):
+                    parsed["papers"] = parsed["papers"][:max_results]
+                    if isinstance(parsed.get("comparative_matrix"), list):
+                        parsed["comparative_matrix"] = parsed["comparative_matrix"][
+                            :max_results
+                        ]
                 parsed["ok"] = True
                 return json_dump(parsed)
             return json_dump({"ok": True, "query": query, "result": parsed})
@@ -1029,7 +1074,7 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 else "unexpected error fetching or parsing source"
             )
             return error_payload(
-                f"{type(exc).__name__}: {exc or default_msg}", mode=mode
+                f"{type(exc).__name__}: {str(exc).strip() or default_msg}", mode=mode
             )
 
     return [

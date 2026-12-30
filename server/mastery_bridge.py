@@ -82,6 +82,12 @@ def _parse_modules(raw_modules: Any) -> tuple[list[Any], dict[str, Any]]:
                 )
             kp_id = str(raw_kp.get("id") or f"kp_{uuid.uuid4().hex[:8]}").strip()
             client_ref = str(raw_kp.get("client_ref") or "").strip()
+            raw_prereq_ids = raw_kp.get("prerequisite_ids")
+            prereq_ids = (
+                [str(item).strip() for item in raw_prereq_ids if str(item).strip()]
+                if isinstance(raw_prereq_ids, list)
+                else []
+            )
             prereq_refs = normalize_refs(
                 raw_kp.get("prerequisite_refs"), label="prerequisite"
             )
@@ -94,6 +100,7 @@ def _parse_modules(raw_modules: Any) -> tuple[list[Any], dict[str, Any]]:
                     name=kp_name,
                     type=KnowledgeType(raw_type),
                     module_id=mod_id,
+                    prerequisite_ids=prereq_ids,
                 )
             )
             if client_ref or prereq_refs or source_refs:
@@ -294,7 +301,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
         pid = _resolve_path_id(args, state)
         if not pid:
             return error_payload(
-                "No active mastery path. Call mastery_build or switch first."
+                "No active mastery path. Call mastery_build or mastery_control(action='switch_path', path_id=...) first."
             )
         fields = {
             key: str(args[key]).strip()
@@ -405,7 +412,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
             else "medium",
         )
         try:
-            _, interaction, replayed = await asyncio.to_thread(
+            _, interaction, created = await asyncio.to_thread(
                 service.register_question,
                 pid,
                 pending,
@@ -429,7 +436,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                     "prompt": prompt,
                     "options": [{"label": o.label, "body": o.body} for o in options],
                     "difficulty": pending.difficulty,
-                    "replayed": replayed,
+                    "replayed": not created,
                 }
             )
         except (ValueError, RuntimeError) as exc:
@@ -616,23 +623,44 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
             if task.knowledge_point_id == kp.id:
                 next_review_at = task.due_at
                 break
+        unmastered_prerequisites: list[dict[str, str]] = []
+        if kp_after is not None:
+            for prereq_id in getattr(kp_after, "prerequisite_ids", ()) or ():
+                prereq_kp, _, _ = find_knowledge_point(updated, prereq_id)
+                if prereq_kp is None or not is_mastered(updated, prereq_kp):
+                    unmastered_prerequisites.append(
+                        {
+                            "id": prereq_id,
+                            "name": prereq_kp.name if prereq_kp is not None else prereq_id,
+                        }
+                    )
         nxt = next_objective(
             updated, interaction=service.store.get_active_interaction(pid)
         )
-        return json_dump(
-            {
-                "ok": True,
-                "path_id": pid,
-                "knowledge_point_id": kp.id,
-                "passed": passed,
-                "mastered": bool(kp_after and is_mastered(updated, kp_after)),
-                "mastery_level": display_mastery(updated, kp_after)
-                if kp_after
-                else 0.0,
-                "next_review_at": next_review_at,
-                "next": nxt.model_dump() if hasattr(nxt, "model_dump") else vars(nxt),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "path_id": pid,
+            "knowledge_point_id": kp.id,
+            "passed": passed,
+            "mastered": bool(kp_after and is_mastered(updated, kp_after)),
+            "mastery_level": display_mastery(updated, kp_after)
+            if kp_after
+            else 0.0,
+            "next_review_at": next_review_at,
+            "next": nxt.model_dump() if hasattr(nxt, "model_dump") else vars(nxt),
+        }
+        if unmastered_prerequisites:
+            names = ", ".join(item["name"] for item in unmastered_prerequisites)
+            payload["unmastered_prerequisites"] = unmastered_prerequisites
+            payload["warning"] = (
+                f"Assessed while prerequisite(s) are not yet mastered: {names}."
+            )
+        rep_state = getattr(updated, "repetition_states", {}).get(kp.id)
+        if passed and rep_state is not None and getattr(rep_state, "scheduled_after_failure", False):
+            payload["review_schedule_note"] = (
+                "Same-session pass refreshes recall without postponing the original review deadline."
+            )
+        return json_dump(payload)
 
     async def mastery_revise(args: dict[str, Any]) -> str:
         pid = _resolve_path_id(args, state)
@@ -939,7 +967,42 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 "properties": {
                     "path_id": {"type": "string"},
                     "action": {"type": "string", "enum": ["preview", "commit"]},
-                    "modules": {"type": "array"},
+                    "modules": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "name": {"type": "string"},
+                                "objective": {"type": "string"},
+                                "knowledge_points": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "name": {"type": "string"},
+                                            "type": {
+                                                "type": "string",
+                                                "enum": list(_ALLOWED_KP_TYPES),
+                                            },
+                                            "prerequisite_ids": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                            },
+                                            "client_ref": {"type": "string"},
+                                            "prerequisite_refs": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                            },
+                                        },
+                                        "required": ["name", "type"],
+                                    },
+                                },
+                            },
+                            "required": ["name", "knowledge_points"],
+                        },
+                    },
                     "module_order": {"type": "array", "items": {"type": "string"}},
                     "preview_id": {"type": "integer"},
                 },

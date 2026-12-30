@@ -7,6 +7,7 @@ Reuses :class:`deeptutor.reading.store.ReadingStore` and
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,214 @@ from typing import Any
 from .runtime import MCPToolSpec, SessionState, error_payload, json_dump
 
 _ANNOTATION_COLORS = ("yellow", "green", "blue", "pink", "purple")
+_MAX_HEURISTIC_HEADINGS = 40
+
+_GENERIC_TITLES = frozenset(
+    {
+        "title",
+        "untitled",
+        "untitled document",
+        "document",
+        "document1",
+        "microsoft word",
+        "标题",
+        "无标题",
+        "文档",
+        "新建文档",
+        "未命名",
+    }
+)
+_ARTIFACT_TITLE_SUFFIXES = (
+    ".qxp",
+    ".qxd",
+    ".docx",
+    ".doc",
+    ".indd",
+    ".pptx",
+    ".xlsx",
+    ".pdf",
+)
+
+_STANDALONE_HEADINGS = frozenset(
+    {
+        # English
+        "abstract",
+        "introduction",
+        "background",
+        "related work",
+        "methodology",
+        "methods",
+        "method",
+        "system design",
+        "architecture",
+        "implementation",
+        "experiments",
+        "experimental setup",
+        "evaluation",
+        "results",
+        "results and discussion",
+        "discussion",
+        "analysis",
+        "limitations",
+        "future work",
+        "conclusion",
+        "conclusions",
+        "acknowledgment",
+        "acknowledgments",
+        "acknowledgement",
+        "acknowledgements",
+        "references",
+        "bibliography",
+        "appendix",
+        # Chinese
+        "摘要",
+        "引言",
+        "绪论",
+        "背景",
+        "相关工作",
+        "研究方法",
+        "方法",
+        "实验",
+        "实验结果",
+        "结果与分析",
+        "结果与讨论",
+        "讨论",
+        "分析",
+        "结论",
+        "总结",
+        "结语",
+        "展望",
+        "致谢",
+        "参考文献",
+        "附录",
+    }
+)
+_NUMBERED_HEADING_RE = re.compile(
+    r"^(\d+(?:\.\d+){0,3})[\s\u3000、.．]+(.+)$"
+)
+_CAPTION_PREFIX_RE = re.compile(
+    r"^(?:fig(?:ure)?\.?|table|eq(?:uation)?\.?|图|表|式)\s*\d", re.IGNORECASE
+)
+_HAS_TEXT_RE = re.compile(r"[A-Za-z\u4e00-\u9fff]{2,}")
+_DOT_LEADER_RE = re.compile(r"[.·…]{3,}")
+_BAD_HEADING_END_CHARS = ("。", ";", "；", ",", "，")
+_BAD_HEADING_START_CHARS = ("=", "<", ">", "+", "-", "/", "%", "(", "（", "[", "【")
+
+
+def _clean_title(title: str | None, filename: str | None) -> str:
+    raw = (title or "").strip()
+    lower = raw.lower()
+    is_generic = (
+        not raw
+        or lower in _GENERIC_TITLES
+        or lower.startswith("microsoft word")
+        or lower.endswith(_ARTIFACT_TITLE_SUFFIXES)
+    )
+    if is_generic and filename:
+        stem = Path(filename).stem
+        cleaned = re.sub(r"_+", " ", stem).strip()
+        if cleaned:
+            return cleaned
+    return raw
+
+
+def _clean_read_text(text: str) -> str:
+    """Conservatively clean PDF whitespace fragmentation while preserving readability."""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Collapse space-only blank lines (common `\n \n` fragmentation in justified CJK+EN PDFs).
+    cleaned = re.sub(r"\n[ \t]+\n", "\n", cleaned)
+    # Strip trailing spaces/tabs on each line.
+    cleaned = re.sub(r"[ \t]+$", "", cleaned, flags=re.MULTILINE)
+    # Collapse excessive blank lines while keeping single paragraph breaks intact.
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned
+
+
+def _extract_heuristic_headings(
+    store: Any, manifest: Any, *, max_entries: int = _MAX_HEURISTIC_HEADINGS
+) -> list[tuple[int, int, str]]:
+    """Scan extracted unit texts for clear section headings as an outline fallback."""
+    entries: list[tuple[int, int, str]] = []
+    seen_titles: set[str] = set()
+
+    for locator, text in store.iter_units(manifest.material_id):
+        if not text:
+            continue
+        for raw_line in text.splitlines():
+            line = re.sub(r"[ \t\u3000]+", " ", raw_line).strip()
+            if not line or len(line) < 2 or len(line) > 80:
+                continue
+            if _CAPTION_PREFIX_RE.match(line) or _DOT_LEADER_RE.search(line):
+                continue
+
+            # Standalone English/Chinese heading
+            normalized_standalone = re.sub(r"\s+", "", line.rstrip(":：")).lower()
+            if (
+                normalized_standalone in _STANDALONE_HEADINGS
+                or line.rstrip(":：").lower() in _STANDALONE_HEADINGS
+            ):
+                title = line.rstrip(":：").strip()
+                key = f"{locator}:{title.lower()}"
+                if key not in seen_titles:
+                    seen_titles.add(key)
+                    entries.append((locator, 1, title))
+                if len(entries) >= max_entries:
+                    return entries
+                continue
+
+            # Numbered heading (e.g., `1 引言`, `2.2 面式测量`, `2.2.1 ...`)
+            match = _NUMBERED_HEADING_RE.match(line)
+            if not match:
+                continue
+            num_part, heading_body = match.group(1), match.group(2).strip()
+            if "." not in num_part:
+                top_num = int(num_part)
+                if top_num <= 0 or top_num > 30:
+                    continue
+            if (
+                len(heading_body) < 2
+                or len(heading_body) > 60
+                or heading_body.startswith(_BAD_HEADING_START_CHARS)
+                or heading_body.endswith(_BAD_HEADING_END_CHARS)
+                or not _HAS_TEXT_RE.search(heading_body)
+            ):
+                continue
+
+            level = min(num_part.count(".") + 1, 4)
+            title = f"{num_part} {heading_body}"
+            key = f"{locator}:{title.lower()}"
+            if key not in seen_titles:
+                seen_titles.add(key)
+                entries.append((locator, level, title))
+            if len(entries) >= max_entries:
+                return entries
+
+    return entries
+
+
+def _resolve_outline(store: Any, manifest: Any) -> tuple[str, str]:
+    """Return ``(outline_text, source)`` with heuristic fallback when empty."""
+    from deeptutor.reading.service import render_outline
+
+    outline = render_outline(store, manifest.material_id)
+    if "(no outline available" not in outline:
+        return outline, "embedded"
+
+    headings = _extract_heuristic_headings(store, manifest)
+    if not headings:
+        return outline, "none"
+
+    label = manifest.unit
+    title = _clean_title(manifest.title, manifest.filename)
+    header = (
+        f"{manifest.filename} — {manifest.unit_count} {label}s"
+        f"{f', titled “{title}”' if title else ''}"
+    )
+    lines = [header, ""]
+    for locator, level, heading in headings:
+        indent = "  " * max(0, level - 1)
+        lines.append(f"{indent}{label} {locator}: {heading}")
+    return "\n".join(lines), "heuristic_headings"
 
 
 def _resolve_material_id(args: dict[str, Any], state: SessionState) -> str:
@@ -25,7 +234,7 @@ def _resolve_material_id(args: dict[str, Any], state: SessionState) -> str:
 def _manifest_dict(manifest: Any) -> dict[str, Any]:
     return {
         "material_id": manifest.material_id,
-        "title": manifest.title,
+        "title": _clean_title(manifest.title, manifest.filename),
         "filename": manifest.filename,
         "unit": manifest.unit,
         "unit_count": manifest.unit_count,
@@ -50,7 +259,6 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
 
     async def reading_open(args: dict[str, Any]) -> str:
         from deeptutor.reading.models import ReadingError
-        from deeptutor.reading.service import render_outline
         from deeptutor.reading.store import ReadingStore
 
         store = ReadingStore()
@@ -67,8 +275,8 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                     store.ingest, target, filename=filename
                 )
                 state.active_reading_material_id = manifest.material_id
-                outline = await asyncio.to_thread(
-                    render_outline, store, manifest.material_id
+                outline, outline_source = await asyncio.to_thread(
+                    _resolve_outline, store, manifest
                 )
                 return json_dump(
                     {
@@ -76,14 +284,15 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                         "action": "ingested",
                         "material": _manifest_dict(manifest),
                         "outline": outline,
+                        "outline_source": outline_source,
                     }
                 )
 
             if material_id:
                 manifest = await asyncio.to_thread(store.manifest, material_id)
                 state.active_reading_material_id = manifest.material_id
-                outline = await asyncio.to_thread(
-                    render_outline, store, manifest.material_id
+                outline, outline_source = await asyncio.to_thread(
+                    _resolve_outline, store, manifest
                 )
                 return json_dump(
                     {
@@ -91,6 +300,7 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                         "action": "switched",
                         "material": _manifest_dict(manifest),
                         "outline": outline,
+                        "outline_source": outline_source,
                     }
                 )
 
@@ -108,7 +318,6 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
 
     async def reading_outline(args: dict[str, Any]) -> str:
         from deeptutor.reading.models import ReadingError
-        from deeptutor.reading.service import render_outline
         from deeptutor.reading.store import ReadingStore
 
         mid = _resolve_material_id(args, state)
@@ -117,12 +326,13 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
         store = ReadingStore()
         try:
             manifest = await asyncio.to_thread(store.manifest, mid)
-            outline = await asyncio.to_thread(render_outline, store, mid)
+            outline, source = await asyncio.to_thread(_resolve_outline, store, manifest)
             return json_dump(
                 {
                     "ok": True,
                     "material": _manifest_dict(manifest),
                     "outline": outline,
+                    "source": source,
                 }
             )
         except (ReadingError, OSError, ValueError) as exc:
@@ -144,9 +354,12 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
         store = ReadingStore()
         try:
             manifest = await asyncio.to_thread(store.manifest, mid)
+            all_limit = max(limit, manifest.unit_count)
             result = await asyncio.to_thread(
-                search_material, store, mid, query, limit=limit
+                search_material, store, mid, query, limit=all_limit
             )
+            total_hits = len(result.hits)
+            truncated = total_hits > limit
             hits = [
                 {
                     "locator": hit.locator,
@@ -154,7 +367,7 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                     "snippet": hit.snippet,
                     "score": getattr(hit, "score", None),
                 }
-                for hit in result.hits
+                for hit in result.hits[:limit]
             ]
             return json_dump(
                 {
@@ -163,6 +376,8 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                     "unit": manifest.unit,
                     "mode": result.mode,
                     "query": query,
+                    "total_hits": total_hits,
+                    "truncated": truncated,
                     "hits": hits,
                 }
             )
@@ -197,7 +412,7 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                     "unit": rendered.unit,
                     "locators": list(rendered.locators),
                     "truncated": rendered.truncated,
-                    "content": rendered.text,
+                    "content": _clean_read_text(rendered.text),
                 }
             )
         except (ReadingError, OSError, ValueError) as exc:

@@ -33,7 +33,9 @@ leveraging Antigravity parallel subagents for Stage 3 and DeepTutor's primary-so
   - `paper_search` (arXiv literature discovery + follow-up queries)
   - `research_primary_source(mode="preprint", ...)` (read versioned arXiv papers)
   - `research_primary_source(mode="audit", ...)` (static inspection of pinned GitHub commits — never execute downloaded code)
-  - `google_search` (when up-to-date external sources are needed)
+  - `search_web` (when up-to-date external sources are needed)
+- If `kb_search` runs in local fallback mode and returns empty hits on non-text files (or reports `skipped_non_text_files`), pivot to `reading_open`/`reading_search` or `read_file` directly.
+- Never treat `research_primary_source` timeouts or fetch errors as negative evidence about a paper or claim; retry once or note the source as unavailable.
 - Require every subagent to return:
   - Dense factual notes with exact source IDs (`[CIT-1]`, paper arXiv ID + page, or repo commit + file path)
   - Explicit separation of **author claims**, **static code findings**, **generated summaries**, and **inference**

@@ -26,7 +26,7 @@ Switch explicitly via `mastery_control(action="set_mode", mode=...)` and tell th
      - `procedure` (step-by-step skill/calculation) — quantitative gate
      - `concept` (deep understanding) — qualitative Feynman gate
      - `design` (open-ended judgment/tradeoffs) — qualitative Feynman gate
-   - Build the path with `mastery_build`, walk the learner through each module's purpose and order, and revise via **`mastery_revise(action="preview")` → confirm → `mastery_revise(action="commit")`** until approved.
+   - Build the path with `mastery_build`, walk the learner through each module's purpose and order, and revise via **`mastery_revise(action="preview")` → confirm → `mastery_revise(action="commit")`** until approved. When calling `mastery_revise(action="preview")`, carry forward the existing `id` and `prerequisite_ids` on preserved knowledge points so existing prerequisites are not dropped.
    - Once approved, switch to `study` via `mastery_control(action="set_mode", mode="study")`.
 2. **`study`** — Advance one objective at a time from `mastery_status.next`.
    - Never silently rewrite the syllabus during `study`; switch to `outline` to revise and switch back.

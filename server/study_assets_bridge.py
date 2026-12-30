@@ -15,10 +15,19 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
         from deeptutor.tools.builtin import ReadMemoryTool
 
         result = await ReadMemoryTool().execute()
+        content = result.content
+        if isinstance(content, str):
+            content = content.replace(
+                "interact with DeepTutor and update from the Memory page to build one.",
+                "tell the tutor your preferences to save them with memory_write.",
+            ).replace(
+                "update from the Memory page",
+                "tell the tutor your preferences to save them with memory_write",
+            )
         return json_dump(
             {
                 "ok": result.success,
-                "content": result.content,
+                "content": content,
                 "metadata": result.metadata,
             }
         )
@@ -44,10 +53,16 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
         from deeptutor.tools.learning_journal_tools import LearningStatusTool
 
         result = await LearningStatusTool().execute()
+        content = result.content
+        if isinstance(content, str):
+            content = content.replace(
+                "call learning_update with op=set_mission",
+                "call learning_journal_update with op='set_mission'",
+            ).replace("learning_update", "learning_journal_update")
         return json_dump(
             {
                 "ok": result.success,
-                "content": result.content,
+                "content": content,
                 "metadata": result.metadata,
             }
         )

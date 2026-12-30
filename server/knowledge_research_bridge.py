@@ -15,6 +15,8 @@ resolves it in memory via ``embedding_config_scope`` at runtime.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -52,6 +54,7 @@ _INGESTABLE_SUFFIXES = _TEXT_SUFFIXES | {
     ".htm",
 }
 _MAX_FALLBACK_FILE_BYTES = 1_000_000
+_MAX_FALLBACK_TEXT_CHARS = 1_000_000
 
 _PROVIDER_DEFAULTS: dict[str, dict[str, Any]] = {
     "gemini": {
@@ -126,64 +129,172 @@ def _tokenize(text: str) -> list[str]:
     return [t for t in dict.fromkeys(tokens) if len(t) >= 2]
 
 
+def _pdf_extractor_available() -> bool:
+    return (
+        importlib.util.find_spec("fitz") is not None
+        or importlib.util.find_spec("pypdf") is not None
+    )
+
+
+def _extract_pdf_pages(
+    path: Path, max_chars: int = _MAX_FALLBACK_TEXT_CHARS
+) -> list[tuple[int, str]] | None:
+    """Extract (1-indexed page number, text) pairs from a PDF, capped by text size."""
+    try:
+        try:
+            import fitz  # type: ignore[import-untyped]
+        except ImportError:
+            fitz = None
+
+        if fitz is not None:
+            pages: list[tuple[int, str]] = []
+            total_chars = 0
+            with fitz.open(path) as doc:
+                for page_idx, page in enumerate(doc, start=1):
+                    text = page.get_text("text") or ""
+                    if text.strip():
+                        remaining = max_chars - total_chars
+                        if remaining <= 0:
+                            break
+                        if len(text) > remaining:
+                            text = text[:remaining]
+                        pages.append((page_idx, text))
+                        total_chars += len(text)
+            return pages
+
+        from pypdf import PdfReader  # type: ignore[import-untyped]
+
+        reader = PdfReader(str(path))
+        pages = []
+        total_chars = 0
+        for page_idx, page in enumerate(reader.pages, start=1):
+            text = page.extract_text() or ""
+            if text.strip():
+                remaining = max_chars - total_chars
+                if remaining <= 0:
+                    break
+                if len(text) > remaining:
+                    text = text[:remaining]
+                pages.append((page_idx, text))
+                total_chars += len(text)
+        return pages
+    except Exception:  # noqa: BLE001 - corrupt/encrypted/missing PDF extractor
+        return None
+
+
+def _score_paragraph(para: str, query_lower: str, tokens: list[str]) -> int:
+    lower = para.lower()
+    score = 0
+    if query_lower and query_lower in lower:
+        score += 10
+    for tok in tokens:
+        if tok in lower:
+            score += 2 if tok in query_lower else 1
+    return score
+
+
 def _local_text_search(
     root: Path,
     query: str,
     *,
     top_k: int = 6,
     source_path: str = "",
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     from deeptutor.knowledge.manifest import iter_kb_documents
 
     tokens = _tokenize(query)
     query_lower = query.lower().strip()
-    candidates = [
-        p for p in iter_kb_documents(root) if p.suffix.lower() in _TEXT_SUFFIXES
-    ]
+    all_docs = list(iter_kb_documents(root))
     if source_path:
         norm_filter = source_path.strip().replace("\\", "/")
-        candidates = [
+        all_docs = [
             p
-            for p in candidates
+            for p in all_docs
             if p.relative_to(root).as_posix() == norm_filter or p.name == norm_filter
         ]
 
     hits: list[dict[str, Any]] = []
-    for path in candidates:
-        try:
-            if path.stat().st_size > _MAX_FALLBACK_FILE_BYTES:
-                continue
-            content = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if not content.strip():
-            continue
+    skipped_non_text_files: list[str] = []
 
+    for path in all_docs:
         rel = path.relative_to(root).as_posix()
-        paragraphs = [
-            blk.strip() for blk in re.split(r"\n\s*\n", content) if blk.strip()
-        ]
-        for para in paragraphs:
-            lower = para.lower()
-            score = 0
-            if query_lower and query_lower in lower:
-                score += 10
-            for tok in tokens:
-                if tok in lower:
-                    score += 2 if tok in query_lower else 1
-            if score > 0:
-                excerpt = para if len(para) <= 600 else para[:597].rstrip() + "..."
-                hits.append(
-                    {
-                        "source": rel,
-                        "citation": f"[{rel}]",
-                        "score": score,
-                        "excerpt": excerpt,
-                    }
-                )
+        suffix = path.suffix.lower()
+
+        if suffix in _TEXT_SUFFIXES:
+            try:
+                if path.stat().st_size > _MAX_FALLBACK_FILE_BYTES:
+                    skipped_non_text_files.append(rel)
+                    continue
+                content = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                skipped_non_text_files.append(rel)
+                continue
+            if not content.strip():
+                continue
+
+            paragraphs = [
+                blk.strip() for blk in re.split(r"\n\s*\n", content) if blk.strip()
+            ]
+            for para in paragraphs:
+                score = _score_paragraph(para, query_lower, tokens)
+                if score > 0:
+                    excerpt = para if len(para) <= 600 else para[:597].rstrip() + "..."
+                    hits.append(
+                        {
+                            "source": rel,
+                            "citation": f"[{rel}]",
+                            "score": score,
+                            "excerpt": excerpt,
+                        }
+                    )
+        elif suffix == ".pdf":
+            pages = _extract_pdf_pages(path, max_chars=_MAX_FALLBACK_TEXT_CHARS)
+            if not pages:
+                skipped_non_text_files.append(rel)
+                continue
+            for page_num, page_text in pages:
+                paragraphs = [
+                    blk.strip()
+                    for blk in re.split(r"\n\s*\n", page_text)
+                    if blk.strip()
+                ]
+                for para in paragraphs:
+                    score = _score_paragraph(para, query_lower, tokens)
+                    if score > 0:
+                        excerpt = (
+                            para if len(para) <= 600 else para[:597].rstrip() + "..."
+                        )
+                        hits.append(
+                            {
+                                "source": rel,
+                                "page": page_num,
+                                "citation": f"[{rel} p.{page_num}]",
+                                "score": score,
+                                "excerpt": excerpt,
+                            }
+                        )
+        else:
+            skipped_non_text_files.append(rel)
 
     hits.sort(key=lambda item: (-item["score"], item["source"]))
-    return hits[:top_k]
+    warning = ""
+    if skipped_non_text_files:
+        preview = ", ".join(skipped_non_text_files[:5])
+        extra = (
+            f" (+{len(skipped_non_text_files) - 5} more)"
+            if len(skipped_non_text_files) > 5
+            else ""
+        )
+        warning = (
+            f"{len(skipped_non_text_files)} file(s) could not be searched in local fallback "
+            f"mode (unsupported, oversized, or unreadable): {preview}{extra}. "
+            "Use reading_open/reading_search or read_file for those files."
+        )
+    return {
+        "hits": hits[:top_k],
+        "skipped_non_text_files": skipped_non_text_files,
+        "warning": warning,
+    }
 
 
 def _kb_root_and_manager() -> tuple[Path, Any]:
@@ -324,11 +435,39 @@ def _collect_source_files(raw_paths: Any) -> list[Path]:
     return collected
 
 
-def _copy_raw_files(kb_dir: Path, files: list[Path]) -> list[str]:
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _existing_raw_hashes(kb_dir: Path) -> dict[str, str]:
+    raw_dir = kb_dir / "raw"
+    hashes: dict[str, str] = {}
+    if not raw_dir.is_dir():
+        return hashes
+    for existing in raw_dir.iterdir():
+        if existing.is_file():
+            try:
+                hashes[_sha256_file(existing)] = existing.name
+            except OSError:
+                continue
+    return hashes
+
+
+def _copy_raw_files(kb_dir: Path, files: list[Path]) -> tuple[list[str], list[str]]:
     raw_dir = kb_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    existing_hashes = _existing_raw_hashes(kb_dir)
     copied: list[str] = []
+    skipped_duplicates: list[str] = []
     for src in files:
+        src_hash = _sha256_file(src)
+        if src_hash in existing_hashes:
+            skipped_duplicates.append(src.name)
+            continue
         dest = raw_dir / src.name
         if dest.exists() and dest.resolve() != src.resolve():
             stem, suffix = src.stem, src.suffix
@@ -338,8 +477,9 @@ def _copy_raw_files(kb_dir: Path, files: list[Path]) -> list[str]:
             dest = raw_dir / f"{stem}_{idx}{suffix}"
         if not dest.exists() or dest.resolve() != src.resolve():
             shutil.copy2(src, dest)
+        existing_hashes[src_hash] = dest.name
         copied.append(dest.name)
-    return copied
+    return copied, skipped_duplicates
 
 
 def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
@@ -529,7 +669,9 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                     return error_payload(
                         f"RAG initialization failed: {exc}", kb_name=kb_name
                     )
-                copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+                copied, skipped_duplicates = await asyncio.to_thread(
+                    _copy_raw_files, kb_dir, files
+                )
                 return json_dump(
                     {
                         "ok": True,
@@ -538,10 +680,18 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                         "fallback_reason": f"{type(exc).__name__}: {exc}",
                         "document_count": len(copied),
                         "files": copied,
+                        "skipped_duplicates": skipped_duplicates,
                     }
                 )
 
-        copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+        copied, skipped_duplicates = await asyncio.to_thread(
+            _copy_raw_files, kb_dir, files
+        )
+        pdf_note = (
+            "text files and PDFs"
+            if _pdf_extractor_available()
+            else "plain-text files only (install pymupdf or pypdf for PDF search)"
+        )
         return json_dump(
             {
                 "ok": True,
@@ -549,8 +699,9 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 "backend": "raw_only",
                 "document_count": len(copied),
                 "files": copied,
+                "skipped_duplicates": skipped_duplicates,
                 "hint": (
-                    "Created lightweight full-text KB (works immediately with kb_search). "
+                    f"Created lightweight KB (kb_search fallback supports {pdf_note}). "
                     "Configure Gemini or Ollama via embedding_config to upgrade to vector/hybrid RAG."
                 ),
             }
@@ -577,13 +728,34 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
 
         ctx, emb_meta = _runtime_embedding_context()
         if emb_meta.get("ready_for_rag") and (kb_dir / "metadata.json").is_file():
+            existing_hashes = await asyncio.to_thread(_existing_raw_hashes, kb_dir)
+            unique_files: list[Path] = []
+            skipped_duplicates: list[str] = []
+            for src in files:
+                src_hash = await asyncio.to_thread(_sha256_file, src)
+                if src_hash in existing_hashes:
+                    skipped_duplicates.append(src.name)
+                else:
+                    existing_hashes[src_hash] = src.name
+                    unique_files.append(src)
+            if not unique_files:
+                return json_dump(
+                    {
+                        "ok": True,
+                        "kb_name": kb_name,
+                        "backend": "rag",
+                        "added_count": 0,
+                        "files": [],
+                        "skipped_duplicates": skipped_duplicates,
+                    }
+                )
             try:
 
                 def _run_add() -> int:
                     with ctx:
                         return add_documents(
                             kb_name=kb_name,
-                            source_files=[str(f) for f in files],
+                            source_files=[str(f) for f in unique_files],
                             base_dir=str(kb_root),
                         )
 
@@ -594,11 +766,14 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                         "kb_name": kb_name,
                         "backend": "rag",
                         "added_count": added_count,
-                        "files": [f.name for f in files],
+                        "files": [f.name for f in unique_files],
+                        "skipped_duplicates": skipped_duplicates,
                     }
                 )
             except Exception as exc:  # noqa: BLE001
-                copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+                copied, copy_skipped = await asyncio.to_thread(
+                    _copy_raw_files, kb_dir, unique_files
+                )
                 return json_dump(
                     {
                         "ok": True,
@@ -607,10 +782,13 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                         "fallback_reason": f"{type(exc).__name__}: {exc}",
                         "added_count": len(copied),
                         "files": copied,
+                        "skipped_duplicates": skipped_duplicates + copy_skipped,
                     }
                 )
 
-        copied = await asyncio.to_thread(_copy_raw_files, kb_dir, files)
+        copied, skipped_duplicates = await asyncio.to_thread(
+            _copy_raw_files, kb_dir, files
+        )
         return json_dump(
             {
                 "ok": True,
@@ -618,6 +796,7 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 "backend": "raw_only",
                 "added_count": len(copied),
                 "files": copied,
+                "skipped_duplicates": skipped_duplicates,
             }
         )
 
@@ -695,7 +874,6 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
 
     async def kb_search(args: dict[str, Any]) -> str:
         from deeptutor.knowledge.manifest import document_root
-        from deeptutor.tools.rag_tool import rag_search
 
         kb_name = str(args.get("kb_name") or "").strip()
         query = str(args.get("query") or "").strip()
@@ -712,32 +890,41 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
             )
 
         fallback_reason = ""
-        ctx, _emb_meta = _runtime_embedding_context()
-        try:
-            with ctx:
-                rag_result = await rag_search(
-                    query=query,
-                    kb_name=kb_name,
-                    kb_base_dir=str(kb_root),
-                )
-            rag_error = (
-                rag_result.get("error_type") or rag_result.get("error")
-                if isinstance(rag_result, dict)
-                else None
+        ctx, emb_meta = _runtime_embedding_context()
+        if not emb_meta.get("ready_for_rag"):
+            fallback_reason = "Embedding model is not configured or API key is missing."
+        elif not (kb_dir / "metadata.json").is_file():
+            fallback_reason = (
+                f"RAG index not found for {kb_name!r} (metadata.json missing)."
             )
-            if not rag_error:
-                return json_dump(
-                    {
-                        "ok": True,
-                        "backend": "rag",
-                        "kb_name": kb_name,
-                        "query": query,
-                        "result": rag_result,
-                    }
+        else:
+            from deeptutor.tools.rag_tool import rag_search
+
+            try:
+                with ctx:
+                    rag_result = await rag_search(
+                        query=query,
+                        kb_name=kb_name,
+                        kb_base_dir=str(kb_root),
+                    )
+                rag_error = (
+                    rag_result.get("error_type") or rag_result.get("error")
+                    if isinstance(rag_result, dict)
+                    else None
                 )
-            fallback_reason = str(rag_error)
-        except Exception as exc:  # noqa: BLE001 - graceful fallback when RAG deps/index absent
-            fallback_reason = f"{type(exc).__name__}: {exc}"
+                if not rag_error:
+                    return json_dump(
+                        {
+                            "ok": True,
+                            "backend": "rag",
+                            "kb_name": kb_name,
+                            "query": query,
+                            "result": rag_result,
+                        }
+                    )
+                fallback_reason = str(rag_error)
+            except Exception as exc:  # noqa: BLE001 - graceful fallback when RAG deps/index absent
+                fallback_reason = f"{type(exc).__name__}: {exc}"
 
         doc_root = document_root(kb_dir, entry)
         if doc_root is None or not doc_root.is_dir():
@@ -746,19 +933,21 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 kb_name=kb_name,
             )
 
-        hits = await asyncio.to_thread(
+        local_result = await asyncio.to_thread(
             _local_text_search, doc_root, query, top_k=top_k, source_path=source_path
         )
-        return json_dump(
-            {
-                "ok": True,
-                "backend": "local_text_fallback",
-                "fallback_reason": fallback_reason,
-                "kb_name": kb_name,
-                "query": query,
-                "hits": hits,
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "backend": "local_text_fallback",
+            "fallback_reason": fallback_reason,
+            "kb_name": kb_name,
+            "query": query,
+            "hits": local_result["hits"],
+            "skipped_non_text_files": local_result["skipped_non_text_files"],
+        }
+        if local_result["warning"]:
+            payload["warning"] = local_result["warning"]
+        return json_dump(payload)
 
     async def paper_search(args: dict[str, Any]) -> str:
         from deeptutor.tools.research_tools import ResearchLiteratureTool
@@ -780,6 +969,10 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
             parsed = parse_tool_json(result.content)
             if isinstance(parsed, dict) and isinstance(parsed.get("papers"), list):
                 parsed["papers"] = parsed["papers"][:max_results]
+                if isinstance(parsed.get("comparative_matrix"), list):
+                    parsed["comparative_matrix"] = parsed["comparative_matrix"][
+                        :max_results
+                    ]
                 parsed["ok"] = True
                 return json_dump(parsed)
             return json_dump({"ok": True, "query": query, "result": parsed})
@@ -830,7 +1023,14 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 return json_dump(parsed)
             return json_dump({"ok": True, "mode": mode, "result": parsed})
         except Exception as exc:  # noqa: BLE001
-            return error_payload(str(exc), mode=mode)
+            default_msg = (
+                "timed out fetching or parsing source"
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                else "unexpected error fetching or parsing source"
+            )
+            return error_payload(
+                f"{type(exc).__name__}: {exc or default_msg}", mode=mode
+            )
 
     return [
         MCPToolSpec(

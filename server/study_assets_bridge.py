@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from .runtime import MCPToolSpec, SessionState, error_payload, json_dump
+from .runtime import MCPToolSpec, SessionState, error_payload, json_dump, parse_int_arg
+
+_ALLOWED_JOURNAL_KEYS = frozenset(
+    {"op", "topic", "why", "level", "summary", "next_focus", "title", "insight"}
+)
 
 
 def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
@@ -24,9 +28,13 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
                 "update from the Memory page",
                 "tell the tutor your preferences to save them with memory_write",
             )
+        if not result.success:
+            return error_payload(
+                str(content), content=content, metadata=result.metadata
+            )
         return json_dump(
             {
-                "ok": result.success,
+                "ok": True,
                 "content": content,
                 "metadata": result.metadata,
             }
@@ -35,15 +43,24 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
     async def memory_write(args: dict[str, Any]) -> str:
         from deeptutor.tools.builtin import WriteMemoryTool
 
+        text_arg = args.get("text")
+        if text_arg is not None and not isinstance(text_arg, str):
+            return error_payload(
+                f"'text' must be a string; got {type(text_arg).__name__}."
+            )
         result = await WriteMemoryTool().execute(
             op=args.get("op"),
-            text=args.get("text"),
+            text=text_arg,
             target_id=args.get("target_id"),
             reason=args.get("reason"),
         )
+        if not result.success:
+            return error_payload(
+                str(result.content), content=result.content, metadata=result.metadata
+            )
         return json_dump(
             {
-                "ok": result.success,
+                "ok": True,
                 "content": result.content,
                 "metadata": result.metadata,
             }
@@ -63,9 +80,13 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
                 .replace("learning_update", "learning_journal_update")
                 .replace(" / Guided Learning", "")
             )
+        if not result.success:
+            return error_payload(
+                str(content), content=content, metadata=result.metadata
+            )
         return json_dump(
             {
-                "ok": result.success,
+                "ok": True,
                 "content": content,
                 "metadata": result.metadata,
             }
@@ -74,10 +95,19 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
     async def learning_journal_update(args: dict[str, Any]) -> str:
         from deeptutor.tools.learning_journal_tools import LearningUpdateTool
 
+        unknown_keys = sorted(set(args) - _ALLOWED_JOURNAL_KEYS)
+        if unknown_keys:
+            return error_payload(
+                f"Unexpected parameter(s) for learning_journal_update: {', '.join(unknown_keys)}."
+            )
         result = await LearningUpdateTool().execute(**args)
+        if not result.success:
+            return error_payload(
+                str(result.content), content=result.content, metadata=result.metadata
+            )
         return json_dump(
             {
-                "ok": result.success,
+                "ok": True,
                 "content": result.content,
                 "metadata": result.metadata,
             }
@@ -85,6 +115,11 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
 
     async def question_bank(args: dict[str, Any]) -> str:
         from deeptutor.tools.question_bank import run_question_bank
+
+        try:
+            limit = parse_int_arg(args, "limit", default=20, min_value=1, max_value=200)
+        except ValueError as exc:
+            return error_payload(str(exc))
 
         outcome = await run_question_bank(
             action=str(args.get("action") or "overview"),
@@ -99,7 +134,7 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
             question_type=str(args.get("question_type") or ""),
             is_correct=bool(args.get("is_correct", False)),
             bookmarked=bool(args.get("bookmarked", True)),
-            limit=int(args.get("limit") or 20),
+            limit=limit,
         )
         content = outcome.text if outcome.ok else outcome.error
         if isinstance(content, str):
@@ -115,13 +150,14 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
                 "Learning Space → Question Bank",
                 "the question bank (query with question_bank action='list')",
             )
+        meta = {"question_bank": outcome.summary} if outcome.summary else {}
+        if not outcome.ok:
+            return error_payload(str(content), content=content, metadata=meta)
         return json_dump(
             {
-                "ok": outcome.ok,
+                "ok": True,
                 "content": content,
-                "metadata": {"question_bank": outcome.summary}
-                if outcome.summary
-                else {},
+                "metadata": meta,
             }
         )
 
@@ -148,18 +184,29 @@ def build_study_asset_tools(_state: SessionState) -> list[MCPToolSpec]:
                 return json_dump({"ok": True, "notebook": created})
 
             if action == "list_records":
-                nid = str(args.get("notebook_id") or "").strip()
-                if not nid:
+                raw_nid = args.get("notebook_id")
+                if not isinstance(raw_nid, str) or not raw_nid.strip():
                     return error_payload(
-                        "action='list_records' requires 'notebook_id'."
+                        "action='list_records' requires a non-empty string 'notebook_id'."
+                    )
+                nid = raw_nid.strip()
+                existing_nb = await asyncio.to_thread(manager.get_notebook, nid)
+                if existing_nb is None:
+                    return error_payload(
+                        f"Notebook {nid!r} not found.", notebook_id=nid
                     )
                 records = await asyncio.to_thread(manager.get_records, nid)
                 return json_dump({"ok": True, "notebook_id": nid, "records": records})
 
             if action == "read_record":
-                nid = str(args.get("notebook_id") or "").strip()
+                raw_nid = args.get("notebook_id")
+                if not isinstance(raw_nid, str) or not raw_nid.strip():
+                    return error_payload(
+                        "action='read_record' requires a non-empty string 'notebook_id'."
+                    )
+                nid = raw_nid.strip()
                 rid = str(args.get("record_id") or "").strip()
-                if not nid or not rid:
+                if not rid:
                     return error_payload(
                         "action='read_record' requires 'notebook_id' and 'record_id'."
                     )

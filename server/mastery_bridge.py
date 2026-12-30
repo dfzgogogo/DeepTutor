@@ -12,7 +12,7 @@ import asyncio
 import uuid
 from typing import Any
 
-from .runtime import MCPToolSpec, SessionState, error_payload, json_dump
+from .runtime import MCPToolSpec, SessionState, error_payload, json_dump, parse_int_arg
 
 _ALLOWED_KP_TYPES = ("memory", "procedure", "concept", "design")
 _ALLOWED_QUESTION_TYPES = ("choice", "short", "open")
@@ -284,7 +284,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
 
         try:
             modules, relation_refs = _parse_modules(args.get("modules"))
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return error_payload(str(exc))
 
         explicit_pid = str(args.get("path_id") or "").strip()
@@ -357,6 +357,8 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 f"Provide at least one profile field: {', '.join(_PROFILE_FIELDS)}."
             )
         service = _new_service()
+        if not await asyncio.to_thread(service.store.exists, pid):
+            return error_payload(f"Unknown mastery path {pid!r}.", path_id=pid)
         try:
             progress, changed = await asyncio.to_thread(
                 service.record_learner_profile,
@@ -399,6 +401,10 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
         explanation = str(args.get("explanation") or "").strip()
         difficulty = str(args.get("difficulty") or "medium").strip().lower()
         pending_action = str(args.get("pending_action") or "retain").strip().lower()
+        request_id = str(args.get("request_id") or "").strip()
+        if request_id and (pid, request_id) in state.mastery_quiz_requests:
+            cached = state.mastery_quiz_requests[(pid, request_id)]
+            return json_dump({**cached, "replayed": True})
         if qtype not in _ALLOWED_QUESTION_TYPES:
             return error_payload(
                 f"question_type must be one of {_ALLOWED_QUESTION_TYPES}."
@@ -462,6 +468,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 pending,
                 pending_action=pending_action,
                 session_id="antigravity",
+                turn_id=request_id,
                 mastery_mode=mode,
             )
             await asyncio.to_thread(
@@ -470,19 +477,20 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 interaction_id=interaction.interaction_id,
                 session_id="antigravity",
             )
-            return json_dump(
-                {
-                    "ok": True,
-                    "path_id": pid,
-                    "question_id": interaction.interaction_id,
-                    "knowledge_point_id": kp.id,
-                    "question_type": qtype,
-                    "prompt": prompt,
-                    "options": [{"label": o.label, "body": o.body} for o in options],
-                    "difficulty": pending.difficulty,
-                    "replayed": not created,
-                }
-            )
+            payload = {
+                "ok": True,
+                "path_id": pid,
+                "question_id": interaction.interaction_id,
+                "knowledge_point_id": kp.id,
+                "question_type": qtype,
+                "prompt": prompt,
+                "options": [{"label": o.label, "body": o.body} for o in options],
+                "difficulty": pending.difficulty,
+                "replayed": not created,
+            }
+            if request_id:
+                state.mastery_quiz_requests[(pid, request_id)] = dict(payload)
+            return json_dump(payload)
         except (ValueError, RuntimeError) as exc:
             return error_payload(str(exc), path_id=pid)
 
@@ -506,6 +514,12 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
         answer = str(args.get("answer") or "").strip()
         qid = str(args.get("question_id") or "").strip()
         sync_qb = bool(args.get("sync_question_bank", True))
+        request_id = str(args.get("request_id") or "").strip()
+        if request_id and (pid, request_id) in state.mastery_grade_requests:
+            cached = state.mastery_grade_requests[(pid, request_id)]
+            return json_dump(
+                {**cached, "replayed": True, "question_bank_synced": False}
+            )
         if not answer:
             return error_payload("mastery_grade requires the learner's 'answer'.")
 
@@ -556,6 +570,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 resolved_choice_options=choice_map or None,
                 scheduler=scheduler,
                 session_id="antigravity",
+                turn_id=request_id,
                 mastery_mode=mode,
             )
         except (ValueError, RuntimeError) as exc:
@@ -590,25 +605,26 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
         nxt = next_objective(
             progress, interaction=service.store.get_active_interaction(pid)
         )
-        return json_dump(
-            {
-                "ok": True,
-                "path_id": pid,
-                "question_id": graded.interaction_id,
-                "knowledge_point_id": question.knowledge_point_id,
-                "is_correct": is_correct,
-                "expected_answer": question.expected_answer,
-                "explanation": question.explanation,
-                "mastered": mastered,
-                "mastery_level": display_mastery(progress, kp) if kp else 0.0,
-                "gate_kind": gate_kind(kp) if kp else "",
-                "gate_threshold": gate_threshold(kp.type) if kp else 0.0,
-                "next_review_at": next_review_at,
-                "question_bank_synced": qb_synced,
-                "replayed": replayed,
-                "next": nxt.model_dump() if hasattr(nxt, "model_dump") else vars(nxt),
-            }
-        )
+        payload = {
+            "ok": True,
+            "path_id": pid,
+            "question_id": graded.interaction_id,
+            "knowledge_point_id": question.knowledge_point_id,
+            "is_correct": is_correct,
+            "expected_answer": question.expected_answer,
+            "explanation": question.explanation,
+            "mastered": mastered,
+            "mastery_level": display_mastery(progress, kp) if kp else 0.0,
+            "gate_kind": gate_kind(kp) if kp else "",
+            "gate_threshold": gate_threshold(kp.type) if kp else 0.0,
+            "next_review_at": next_review_at,
+            "question_bank_synced": qb_synced,
+            "replayed": replayed,
+            "next": nxt.model_dump() if hasattr(nxt, "model_dump") else vars(nxt),
+        }
+        if request_id:
+            state.mastery_grade_requests[(pid, request_id)] = dict(payload)
+        return json_dump(payload)
 
     async def mastery_assess(args: dict[str, Any]) -> str:
         from deeptutor.learning.policy import (
@@ -712,6 +728,8 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
             return error_payload("No active mastery path.")
         action = str(args.get("action") or "preview").strip().lower()
         service = _new_service()
+        if not await asyncio.to_thread(service.store.exists, pid):
+            return error_payload(f"Unknown mastery path {pid!r}.", path_id=pid)
 
         try:
             if action == "preview":
@@ -742,7 +760,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
             if action == "commit":
                 if "preview_id" not in args:
                     return error_payload("action='commit' requires 'preview_id'.")
-                preview_id = int(args["preview_id"])
+                preview_id = parse_int_arg(args, "preview_id")
                 progress, receipt = await asyncio.to_thread(
                     service.commit_module_revision,
                     pid,
@@ -762,7 +780,7 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                 )
 
             return error_payload("action must be 'preview' or 'commit'.")
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, TypeError, KeyError, RuntimeError) as exc:
             return error_payload(str(exc), path_id=pid)
 
     async def mastery_control(args: dict[str, Any]) -> str:
@@ -961,6 +979,10 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                         "type": "string",
                         "enum": ["retain", "replace"],
                     },
+                    "request_id": {
+                        "type": "string",
+                        "description": "Optional idempotency key; replaying the same request_id returns the previous result with replayed=true without double-scoring.",
+                    },
                 },
                 "required": ["knowledge_point_id", "prompt", "expected_answer"],
             },
@@ -979,6 +1001,10 @@ def build_mastery_tools(state: SessionState) -> list[MCPToolSpec]:
                     "question_id": {"type": "string"},
                     "answer": {"type": "string"},
                     "sync_question_bank": {"type": "boolean"},
+                    "request_id": {
+                        "type": "string",
+                        "description": "Optional idempotency key; replaying the same request_id returns the previous result with replayed=true without double-scoring.",
+                    },
                 },
                 "required": ["answer"],
             },

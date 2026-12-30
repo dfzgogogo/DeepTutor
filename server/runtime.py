@@ -32,6 +32,12 @@ class SessionState:
 
     active_mastery_path_id: str = ""
     mastery_modes: dict[str, str] = field(default_factory=dict)
+    mastery_quiz_requests: dict[tuple[str, str], dict[str, Any]] = field(
+        default_factory=dict
+    )
+    mastery_grade_requests: dict[tuple[str, str], dict[str, Any]] = field(
+        default_factory=dict
+    )
     active_reading_material_id: str = ""
     active_solve_session_id: str = ""
 
@@ -111,6 +117,54 @@ def parse_tool_json(raw: str) -> Any:
         return {"raw": raw}
 
 
+def parse_int_arg(
+    args: dict[str, Any],
+    key: str,
+    *,
+    default: int | None = None,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Parse an integer tool argument safely, rejecting booleans and bad strings."""
+    raw = args.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is None:
+            raise ValueError(f"{key!r} must be an integer.")
+        value = default
+    elif isinstance(raw, bool):
+        raise ValueError(f"{key!r} must be an integer; got boolean {raw!r}.")
+    else:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key!r} must be an integer; got {raw!r}.") from exc
+    if min_value is not None:
+        value = max(min_value, value)
+    if max_value is not None:
+        value = min(max_value, value)
+    return value
+
+
+def parse_float_arg(
+    args: dict[str, Any],
+    key: str,
+    *,
+    default: float | None = None,
+) -> float:
+    """Parse a float tool argument safely, rejecting booleans and bad strings."""
+    raw = args.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if default is None:
+            raise ValueError(f"{key!r} must be a number.")
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{key!r} must be a number; got boolean {raw!r}.")
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key!r} must be a number; got {raw!r}.") from exc
+
+
 __all__ = [
     "MCPHandler",
     "MCPToolSpec",
@@ -119,6 +173,8 @@ __all__ = [
     "ensure_deeptutor_importable",
     "error_payload",
     "json_dump",
+    "parse_float_arg",
+    "parse_int_arg",
     "parse_tool_json",
     "resolve_runtime_home",
 ]

@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .runtime import MCPToolSpec, SessionState, error_payload, json_dump
+from .runtime import MCPToolSpec, SessionState, error_payload, json_dump, parse_int_arg
 
 _ANNOTATION_COLORS = ("yellow", "green", "blue", "pink", "purple")
 _MAX_HEURISTIC_HEADINGS = 40
@@ -99,6 +99,15 @@ _STANDALONE_HEADINGS = frozenset(
 )
 _NUMBERED_HEADING_RE = re.compile(
     r"^(\d+(?:\.\d+){0,3})[\s\u3000、.．]+(.+)$"
+)
+_CJK_CHAPTER_RE = re.compile(
+    r"^(第[一二三四五六七八九十百千\d]+[章节篇部])[\s\u3000:：、.]*(.+)$"
+)
+_CJK_ENUM_RE = re.compile(
+    r"^([一二三四五六七八九十百]+)([、.．])[\s\u3000]*(.+)$"
+)
+_ROMAN_HEADING_RE = re.compile(
+    r"^(X{1,2}(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3}|V)\.\s+([A-Z].+)$"
 )
 _CAPTION_PREFIX_RE = re.compile(
     r"^(?:fig(?:ure)?\.?|table|eq(?:uation)?\.?|图|表|式)\s*\d", re.IGNORECASE
@@ -223,11 +232,50 @@ def _extract_heuristic_headings(
     store: Any, manifest: Any, *, max_entries: int = _MAX_HEURISTIC_HEADINGS
 ) -> list[tuple[int, int, str]]:
     """Scan extracted unit texts for clear section headings as an outline fallback."""
+    units = list(store.iter_units(manifest.material_id))
+    repeated_margin_lines: set[str] = set()
+    if len(units) >= 2:
+        line_pages: dict[str, set[int]] = {}
+        for locator, text in units:
+            if not text:
+                continue
+            norm_lines = [
+                re.sub(r"[ \t\u3000]+", " ", raw_line).strip()
+                for raw_line in text.splitlines()
+            ]
+            non_empty = [ln for ln in norm_lines if ln]
+            for ln in non_empty:
+                line_pages.setdefault(ln, set()).add(locator)
+        repeated_margin_lines = {
+            ln for ln, pages in line_pages.items() if len(pages) >= 2
+        }
+
     entries: list[tuple[int, int, str]] = []
     seen_titles: set[str] = set()
     skip_numbered = False
 
-    for locator, text in store.iter_units(manifest.material_id):
+    def _valid_body(heading_body: str) -> bool:
+        compact_body = re.sub(r"\s+", "", heading_body)
+        return not (
+            len(heading_body) < 2
+            or len(heading_body) > 60
+            or heading_body.startswith(_BAD_HEADING_START_CHARS)
+            or heading_body.endswith(_BAD_HEADING_END_CHARS)
+            or _DOI_BODY_RE.match(heading_body)
+            or not _HAS_TEXT_RE.search(compact_body)
+        )
+
+    def _record(locator: int, level: int, title: str, compact_body: str) -> bool:
+        nonlocal skip_numbered
+        key = f"{locator}:{title.lower()}"
+        if key not in seen_titles:
+            seen_titles.add(key)
+            entries.append((locator, level, title))
+        if compact_body.lower() in _TERMINAL_HEADINGS:
+            skip_numbered = True
+        return len(entries) >= max_entries
+
+    for locator, text in units:
         if not text:
             continue
         prev_line = ""
@@ -238,6 +286,8 @@ def _extract_heuristic_headings(
             current_prev = prev_line
             prev_line = line
 
+            if line in repeated_margin_lines:
+                continue
             if len(line) < 2 or len(line) > 80:
                 continue
             if _CAPTION_PREFIX_RE.match(line) or _DOT_LEADER_RE.search(line):
@@ -272,38 +322,60 @@ def _extract_heuristic_headings(
             if skip_numbered:
                 continue
 
+            if _CAPTION_PREV_RE.search(current_prev):
+                continue
+
+            # Chinese chapter heading (e.g., `第一章 绪论`)
+            cjk_chap = _CJK_CHAPTER_RE.match(line)
+            if cjk_chap:
+                chap, heading_body = cjk_chap.group(1), cjk_chap.group(2).strip()
+                if _valid_body(heading_body):
+                    compact_body = re.sub(r"\s+", "", heading_body)
+                    if _record(locator, 1, f"{chap} {heading_body}", compact_body):
+                        return entries
+                continue
+
+            # Chinese enumerated heading (e.g., `一、研究背景`)
+            cjk_enum = _CJK_ENUM_RE.match(line)
+            if cjk_enum:
+                num, sep, heading_body = (
+                    cjk_enum.group(1),
+                    cjk_enum.group(2),
+                    cjk_enum.group(3).strip(),
+                )
+                if _valid_body(heading_body):
+                    compact_body = re.sub(r"\s+", "", heading_body)
+                    if _record(locator, 2, f"{num}{sep}{heading_body}", compact_body):
+                        return entries
+                continue
+
+            # Roman numeral heading (e.g., `I. Introduction`)
+            roman_match = _ROMAN_HEADING_RE.match(line)
+            if roman_match:
+                roman, heading_body = roman_match.group(1), roman_match.group(2).strip()
+                if _valid_body(heading_body):
+                    compact_body = re.sub(r"\s+", "", heading_body)
+                    if _record(locator, 1, f"{roman}. {heading_body}", compact_body):
+                        return entries
+                continue
+
             # Numbered heading (e.g., `1 引 言`, `2.2 面式测量`, `2.2.1 ...`)
             match = _NUMBERED_HEADING_RE.match(line)
             if not match:
-                continue
-            if _CAPTION_PREV_RE.search(current_prev):
                 continue
             num_part, heading_body = match.group(1), match.group(2).strip()
             if "." not in num_part:
                 top_num = int(num_part)
                 if top_num <= 0 or top_num > 30:
                     continue
-            compact_body = re.sub(r"\s+", "", heading_body)
-            if (
-                len(heading_body) < 2
-                or len(heading_body) > 60
-                or heading_body.startswith(_BAD_HEADING_START_CHARS)
-                or heading_body.endswith(_BAD_HEADING_END_CHARS)
-                or _DOI_BODY_RE.match(heading_body)
-                or (heading_body.startswith("/") and "." in num_part)
-                or not _HAS_TEXT_RE.search(compact_body)
+            if not _valid_body(heading_body) or (
+                heading_body.startswith("/") and "." in num_part
             ):
                 continue
 
+            compact_body = re.sub(r"\s+", "", heading_body)
             level = min(num_part.count(".") + 1, 4)
-            title = f"{num_part} {heading_body}"
-            key = f"{locator}:{title.lower()}"
-            if key not in seen_titles:
-                seen_titles.add(key)
-                entries.append((locator, level, title))
-            if compact_body.lower() in _TERMINAL_HEADINGS:
-                skip_numbered = True
-            if len(entries) >= max_entries:
+            if _record(locator, level, f"{num_part} {heading_body}", compact_body):
                 return entries
 
     return entries
@@ -458,7 +530,10 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
         query = str(args.get("query") or "").strip()
         if not query:
             return error_payload("reading_search requires a non-empty 'query'.")
-        limit = max(1, min(int(args.get("limit") or 8), 20))
+        try:
+            limit = parse_int_arg(args, "limit", default=8, min_value=1, max_value=20)
+        except ValueError as exc:
+            return error_payload(str(exc), material_id=mid)
 
         store = ReadingStore()
         try:
@@ -515,8 +590,16 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
             return error_payload(
                 "reading_read requires 'locators' (e.g. '1', '2-4', or '1,5')."
             )
-        max_chars = int(args.get("max_chars") or MAX_READ_CHARS)
-        max_chars = max(500, min(max_chars, MAX_READ_CHARS))
+        try:
+            max_chars = parse_int_arg(
+                args,
+                "max_chars",
+                default=MAX_READ_CHARS,
+                min_value=500,
+                max_value=MAX_READ_CHARS,
+            )
+        except ValueError as exc:
+            return error_payload(str(exc), material_id=mid)
 
         store = ReadingStore()
         try:
@@ -548,8 +631,8 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
         if not quote:
             return error_payload("reading_verify_quote requires a non-empty 'quote'.")
         try:
-            locator = int(args.get("locator"))
-        except (TypeError, ValueError):
+            locator = parse_int_arg(args, "locator")
+        except ValueError:
             return error_payload("reading_verify_quote requires an integer 'locator'.")
 
         store = ReadingStore()
@@ -641,8 +724,8 @@ def build_reading_tools(state: SessionState) -> list[MCPToolSpec]:
                 if color not in _ANNOTATION_COLORS:
                     color = "yellow"
                 try:
-                    locator = int(args.get("locator"))
-                except (TypeError, ValueError):
+                    locator = parse_int_arg(args, "locator")
+                except ValueError:
                     return error_payload("action='add' requires an integer 'locator'.")
                 if not quote:
                     return error_payload("action='add' requires a verbatim 'quote'.")

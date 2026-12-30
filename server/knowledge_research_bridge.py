@@ -29,6 +29,8 @@ from .runtime import (
     SessionState,
     error_payload,
     json_dump,
+    parse_float_arg,
+    parse_int_arg,
     parse_tool_json,
 )
 
@@ -560,11 +562,18 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                     f"Provider {provider!r} requires an explicit 'model' name."
                 )
 
-            dimension = (
-                int(args["dimension"])
-                if args.get("dimension") is not None
-                else int(defaults["dimension"])
-            )
+            try:
+                dimension = parse_int_arg(
+                    args, "dimension", default=int(defaults["dimension"])
+                )
+                batch_size = parse_int_arg(
+                    args, "batch_size", default=int(defaults["batch_size"])
+                )
+                batch_delay = parse_float_arg(
+                    args, "batch_delay", default=float(defaults["batch_delay"])
+                )
+            except ValueError as exc:
+                return error_payload(str(exc), provider=provider)
             base_url = str(
                 args.get("base_url") or defaults.get("base_url") or ""
             ).strip()
@@ -572,12 +581,6 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                 str(args["api_key_env"]).strip()
                 if "api_key_env" in args and args["api_key_env"] is not None
                 else str(defaults["api_key_env"])
-            )
-            batch_size = int(args.get("batch_size") or defaults["batch_size"])
-            batch_delay = (
-                float(args["batch_delay"])
-                if args.get("batch_delay") is not None
-                else float(defaults["batch_delay"])
             )
 
             def _save() -> dict[str, Any]:
@@ -660,7 +663,10 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
         except ValueError as exc:
             return error_payload(str(exc), kb_name=kb_name)
 
-        kb_root, _manager = _kb_root_and_manager()
+        try:
+            kb_root, _manager = _kb_root_and_manager()
+        except Exception as exc:  # noqa: BLE001 - catalog corruption or IO error
+            return error_payload(str(exc), kb_name=kb_name)
         kb_dir = kb_root / kb_name
         ctx, emb_meta = _runtime_embedding_context()
 
@@ -674,17 +680,13 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
 
         if mode != "raw_only" and emb_meta.get("ready_for_rag"):
             try:
-
-                def _run_init() -> bool:
-                    with ctx:
-                        return initialize_knowledge_base(
-                            kb_name=kb_name,
-                            source_files=[str(f) for f in files],
-                            base_dir=str(kb_root),
-                            rag_provider=rag_provider,
-                        )
-
-                ok = await asyncio.to_thread(_run_init)
+                with ctx:
+                    ok = await initialize_knowledge_base(
+                        kb_name=kb_name,
+                        source_files=[str(f) for f in files],
+                        base_dir=str(kb_root),
+                        rag_provider=rag_provider,
+                    )
                 if ok:
                     return json_dump(
                         {
@@ -754,8 +756,11 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
         except ValueError as exc:
             return error_payload(str(exc), kb_name=kb_name)
 
-        kb_root, manager = _kb_root_and_manager()
-        kb_dir, _entry = _load_kb_entry(kb_root, kb_name, manager)
+        try:
+            kb_root, manager = _kb_root_and_manager()
+            kb_dir, _entry = _load_kb_entry(kb_root, kb_name, manager)
+        except Exception as exc:  # noqa: BLE001 - catalog corruption or IO error
+            return error_payload(str(exc), kb_name=kb_name)
         if not kb_dir.exists():
             return error_payload(
                 f"Knowledge base {kb_name!r} does not exist. Call kb_create first.",
@@ -786,16 +791,12 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
                     }
                 )
             try:
-
-                def _run_add() -> int:
-                    with ctx:
-                        return add_documents(
-                            kb_name=kb_name,
-                            source_files=[str(f) for f in unique_files],
-                            base_dir=str(kb_root),
-                        )
-
-                added_count = await asyncio.to_thread(_run_add)
+                with ctx:
+                    added_count = await add_documents(
+                        kb_name=kb_name,
+                        source_files=[str(f) for f in unique_files],
+                        base_dir=str(kb_root),
+                    )
                 return json_dump(
                     {
                         "ok": True,
@@ -872,7 +873,7 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
         try:
             kbs = await asyncio.to_thread(_scan)
             return json_dump({"ok": True, "count": len(kbs), "knowledge_bases": kbs})
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - catalog corruption or IO error
             return error_payload(str(exc))
 
     async def kb_files(args: dict[str, Any]) -> str:
@@ -880,7 +881,10 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
 
         kb_name = str(args.get("kb_name") or "").strip()
         pattern = str(args.get("pattern") or "").strip()
-        limit = max(1, min(int(args.get("limit") or 200), 1000))
+        try:
+            limit = parse_int_arg(args, "limit", default=200, min_value=1, max_value=1000)
+        except ValueError as exc:
+            return error_payload(str(exc), kb_name=kb_name)
         if not kb_name:
             return error_payload("kb_files requires 'kb_name'.")
 
@@ -905,7 +909,7 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
         try:
             payload = await asyncio.to_thread(_inspect)
             return json_dump(payload)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - catalog corruption or IO error
             return error_payload(str(exc), kb_name=kb_name)
 
     async def kb_search(args: dict[str, Any]) -> str:
@@ -914,12 +918,18 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
         kb_name = str(args.get("kb_name") or "").strip()
         query = str(args.get("query") or "").strip()
         source_path = str(args.get("source_path") or "").strip()
-        top_k = max(1, min(int(args.get("top_k") or 6), 20))
+        try:
+            top_k = parse_int_arg(args, "top_k", default=6, min_value=1, max_value=20)
+        except ValueError as exc:
+            return error_payload(str(exc), kb_name=kb_name)
         if not kb_name or not query:
             return error_payload("kb_search requires 'kb_name' and non-empty 'query'.")
 
-        kb_root, manager = _kb_root_and_manager()
-        kb_dir, entry = _load_kb_entry(kb_root, kb_name, manager)
+        try:
+            kb_root, manager = _kb_root_and_manager()
+            kb_dir, entry = _load_kb_entry(kb_root, kb_name, manager)
+        except Exception as exc:  # noqa: BLE001 - catalog corruption or IO error
+            return error_payload(str(exc), kb_name=kb_name)
         if not kb_dir.exists():
             return error_payload(
                 f"Knowledge base {kb_name!r} does not exist.", kb_name=kb_name
@@ -990,7 +1000,12 @@ def build_knowledge_research_tools(_state: SessionState) -> list[MCPToolSpec]:
 
         query = str(args.get("query") or "").strip()
         followups = args.get("followups") or []
-        max_results = max(1, min(int(args.get("max_results") or 10), 25))
+        try:
+            max_results = parse_int_arg(
+                args, "max_results", default=10, min_value=1, max_value=25
+            )
+        except ValueError as exc:
+            return error_payload(str(exc), query=query)
         if not query:
             return error_payload("paper_search requires a non-empty 'query'.")
         if not isinstance(followups, list):

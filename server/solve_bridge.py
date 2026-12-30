@@ -65,12 +65,17 @@ def build_solve_tools(state: SessionState) -> list[MCPToolSpec]:
         return json_dump({"ok": result.success, "session_id": sid, "result": payload})
 
     async def solve_finish_step(args: dict[str, Any]) -> str:
-        from deeptutor.capabilities.solve.session import get_session
+        from deeptutor.capabilities.solve.session import _SESSIONS, get_session
         from deeptutor.capabilities.solve.tools import SolveFinishStepTool
 
         sid = str(args.get("session_id") or state.active_solve_session_id or "").strip()
         if not sid:
             return error_payload("No active solve session. Call solve_plan first.")
+        if sid not in _SESSIONS:
+            return error_payload(
+                f"Unknown solve session {sid!r}. Call solve_plan first.",
+                session_id=sid,
+            )
 
         step_id = str(args.get("step_id") or "").strip()
         summary = str(args.get("summary") or "").strip()
@@ -94,12 +99,17 @@ def build_solve_tools(state: SessionState) -> list[MCPToolSpec]:
         return json_dump({"ok": True, "session_id": sid, "result": payload})
 
     async def solve_replan(args: dict[str, Any]) -> str:
-        from deeptutor.capabilities.solve.session import get_session
+        from deeptutor.capabilities.solve.session import _SESSIONS, get_session
         from deeptutor.capabilities.solve.tools import SolveReplanTool
 
         sid = str(args.get("session_id") or state.active_solve_session_id or "").strip()
         if not sid:
             return error_payload("No active solve session. Call solve_plan first.")
+        if sid not in _SESSIONS:
+            return error_payload(
+                f"Unknown solve session {sid!r}. Call solve_plan first.",
+                session_id=sid,
+            )
 
         reason = str(args.get("reason") or "").strip()
         steps = args.get("steps")

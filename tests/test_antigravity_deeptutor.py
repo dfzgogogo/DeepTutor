@@ -744,7 +744,7 @@ def test_embedding_config_and_kb_creation_lifecycle(
         assert created_rag["ok"] is True
         assert created_rag["backend"] == "rag"
         assert created_rag["embedding"]["provider"] == "gemini"
-        assert mock_init.called
+        mock_init.assert_awaited_once()
 
     # Clear embedding -> auto mode creates lightweight raw_only KB usable immediately
     cleared = _call_json(registry, "embedding_config", action="clear")

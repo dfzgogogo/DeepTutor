@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdio MCP server exposing DeepTutor's deterministic engines to Antigravity.
 
-Registers 29 tools across 5 bridge modules (solve, mastery, reading, study
+Registers 32 tools across 5 bridge modules (solve, mastery, reading, study
 assets, knowledge & research) while keeping stdout strictly reserved for
 JSON-RPC frames. Logs go exclusively to stderr.
 """
@@ -41,7 +41,7 @@ logger = logging.getLogger("antigravity_deeptutor_mcp")
 
 
 def build_tool_registry(state: SessionState | None = None) -> dict[str, MCPToolSpec]:
-    """Assemble all 29 MCP tool specifications keyed by tool name."""
+    """Assemble all 32 MCP tool specifications keyed by tool name."""
     active_state = state or SessionState()
     specs: list[MCPToolSpec] = [
         *build_solve_tools(active_state),

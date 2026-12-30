@@ -11,7 +11,7 @@ echo "==> Installing Python dependencies via ${PYTHON_BIN}..."
 
 echo "==> Copying plugin files to ${TARGET_DIR}..."
 mkdir -p "${TARGET_DIR}"
-for item in plugin.json mcp_config.json README.md LICENSE requirements.txt assets rules skills server; do
+for item in plugin.json mcp_config.json README.md USER_GUIDE.zh-CN.md LICENSE requirements.txt assets rules skills server; do
   if [ -e "${SCRIPT_DIR}/${item}" ]; then
     rm -rf "${TARGET_DIR:?}/${item}"
     cp -a "${SCRIPT_DIR}/${item}" "${TARGET_DIR}/${item}"

@@ -1,5 +1,7 @@
 # DeepTutor for Antigravity
 
+> 中文用户请直接参阅：[中文使用手册 (USER_GUIDE.zh-CN.md)](./USER_GUIDE.zh-CN.md)
+
 A native Antigravity plugin that brings DeepTutor's **7 core teaching modes** into Antigravity
 while **directly reusing DeepTutor's deterministic Python engines** over stdio MCP — with
 **zero external LLM API keys required**. Antigravity's own model handles reasoning, pedagogy,
@@ -13,7 +15,7 @@ Antigravity Host Agent (reasoning, native tools, ask_question, parallel subagent
   ├── rules/AGENTS.md               # Lightweight 7-mode intent router + shared guardrails
   ├── skills/<mode>/SKILL.md        # 7 progressive-disclosure teaching playbooks
   └── mcp_config.json               # Launches bundled stdio MCP server
-        └── server/deeptutor_mcp_server.py   (29 tools, ZERO internal LLM calls)
+        └── server/deeptutor_mcp_server.py   (32 tools, ZERO internal LLM calls)
               ├── solve_bridge.py              → deeptutor.capabilities.solve.{tools,session}
               ├── mastery_bridge.py            → deeptutor.learning.{service,policy,storage,review_strategy}
               ├── reading_bridge.py            → deeptutor.reading.{store,service}
